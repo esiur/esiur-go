@@ -19,6 +19,11 @@ type PropertyModified struct {
 	Age        uint64
 	Cursor     Cursor
 	RecordedAt time.Time
+	// Region is the part that changed, for a region update; nil for a whole-value modification.
+	// Value is the whole value either way.
+	Region *data.TensorRegion
+	// BaseAge is the age the property had just before a region update; 0 for a whole value.
+	BaseAge uint64
 }
 
 // EventOccurred describes one raised event.
@@ -148,7 +153,64 @@ func (i *Instance) SetValue(index int, value any) error {
 	if err != nil {
 		return err
 	}
-	i.field(p.field).Addr().Interface().(propertyField).setAny(v)
+	return i.field(p.field).Addr().Interface().(propertyField).setAny(v)
+}
+
+// ModifiedRegion says that part of a tensor property was changed in place, and publishes only
+// that part. Change the elements first, then name the region:
+//
+//	weights := m.Weights.Get()
+//	copy(weights.Data[row*columns:], newRow)
+//	err := m.Instance().ModifiedRegion("weights", []int{row, 0}, []int{1, columns})
+//
+// name is the property's exported name or the name of its Go field. The region is copied out of
+// the tensor here, takes the next revision like any modification, and reaches attached peers
+// as a PropertyRegionModified. A region never changes the shape; Set the property to replace
+// the tensor.
+func (i *Instance) ModifiedRegion(name string, offset, size []int) error {
+	index := -1
+	for k, p := range i.Type.Properties {
+		if p.Name == name || p.GoName == name {
+			index = k
+			break
+		}
+	}
+	if index < 0 {
+		return fmt.Errorf("%s has no property %q.", i.Type.Name(), name)
+	}
+	property := i.Type.Properties[index]
+	whole := i.ValueOf(index)
+	tensor := data.AsTensor(whole)
+	if tensor == nil {
+		return fmt.Errorf("Property `%s` holds no tensor to take a region of.", property.Name)
+	}
+	if !data.RegionFits(tensor.Type().Sizes, offset, size) {
+		return fmt.Errorf("Property `%s` is %s and %s.", property.Name, tensor, data.DescribeMissingRegion(offset, size))
+	}
+	// Copied once, so nothing downstream keeps a reference into the live tensor.
+	part, err := tensor.CopyRegion(offset, size)
+	if err != nil {
+		return err
+	}
+	region := &data.TensorRegion{Offset: append([]int{}, offset...), Value: part}
+
+	i.mu.Lock()
+	base := i.ages[index]
+	cursor := i.nextCursorLocked()
+	now := time.Now().UTC()
+	i.ages[index] = cursor.Revision
+	i.dates[index] = now
+	listeners := append([]*func(PropertyModified){}, i.propertyListeners...)
+	i.mu.Unlock()
+	if store, ok := i.Store.(RegionStore); ok {
+		store.ModifyRegion(i.Resource, index, *region, whole, cursor.Revision, now)
+	} else {
+		i.Store.Modify(i.Resource, index, whole, cursor.Revision, now)
+	}
+	change := PropertyModified{i.Resource, index, whole, cursor.Revision, cursor, now, region, base}
+	for _, l := range listeners {
+		safely(func() { (*l)(change) })
+	}
 	return nil
 }
 
@@ -186,7 +248,7 @@ func (i *Instance) modified(index int, value any) {
 	listeners := append([]*func(PropertyModified){}, i.propertyListeners...)
 	i.mu.Unlock()
 	i.Store.Modify(i.Resource, index, value, cursor.Revision, now)
-	change := PropertyModified{i.Resource, index, value, cursor.Revision, cursor, now}
+	change := PropertyModified{i.Resource, index, value, cursor.Revision, cursor, now, nil, 0}
 	for _, l := range listeners {
 		safely(func() { (*l)(change) })
 	}

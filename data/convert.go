@@ -444,6 +444,8 @@ func GoTypeOf(tru Tru, types *TypeRegistry) reflect.Type {
 		case tt.Kind.IsTuple():
 			return typeTypedTuple
 		}
+	case TensorType:
+		return tensorGoTypes[tt.Element]
 	case TruTypeDef:
 		if types != nil && !tt.Remote {
 			if def, ok := types.ByID(tt.TypeID); ok && def.GoType != nil {
@@ -482,6 +484,10 @@ func TruOf(t reflect.Type, types *TypeRegistry) Tru {
 		return T.Char
 	case typeMap:
 		return T.DynMap
+	}
+	if element, ok := TensorElementOf(t); ok {
+		// A *Tensor[E] has an element type and no shape of its own: any rank, unless declared.
+		return TensorType{Element: element, AnyRank: true}
 	}
 	if isResourceType(t) {
 		return T.Resource

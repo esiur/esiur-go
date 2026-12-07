@@ -775,7 +775,7 @@ func (c *Connection) dispatch(p *packet.Packet) error {
 	case packet.MethodRequest:
 		c.processRequest(p.Action, p.CallbackID, p.Tdu)
 	case packet.MethodNotification:
-		if p.Action == packet.PropertyModified || p.Action == packet.EventOccurred {
+		if p.Action == packet.PropertyModified || p.Action == packet.EventOccurred || p.Action == packet.PropertyRegionModified {
 			return c.resourceNotification(p.Action, p.Tdu)
 		}
 		if c.OnNotification != nil {

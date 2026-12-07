@@ -14,7 +14,7 @@ import (
 // Dynamic lists decode to []any and maps to Map. Typed lists decode to a slice of the element's
 // Go type ([]int32, []string, [][]int32, ...; []any when the element is nullable or dynamic),
 // typed maps to a Go map (or Map when keys are dynamic), tuples to TypedTuple, TypeDefs to
-// *TypeDefInfo and TRUs to Tru.
+// *TypeDefInfo, TRUs to Tru and tensors to the *Tensor[E] of their element type.
 type Parser struct {
 	Limits Limits
 	// Types resolves registered records and enums.
@@ -221,6 +221,32 @@ func (p *Parser) typedArray(t *ParsedTdu, element Tru, depth int) (reflect.Value
 		return out, nil
 	}
 
+	if width := packedFloatSize(element); width != 0 {
+		if t.PayloadLength%width != 0 {
+			return reflect.Value{}, parseErr("A packed float list of %d bytes is not a whole number of %d-byte elements.", t.PayloadLength, width)
+		}
+		count := t.PayloadLength / width
+		if err := ensureCollectionCount(count, p.Limits.MaximumCollectionItems); err != nil {
+			return reflect.Value{}, err
+		}
+		if err := ensureAllocation(t.PayloadLength, p.Limits.MaximumAllocationSize, "typed array"); err != nil {
+			return reflect.Value{}, err
+		}
+		b := t.Payload()
+		if width == 4 {
+			out := make([]float32, count)
+			for i := range out {
+				out[i] = math.Float32frombits(le32(b[i*4:]))
+			}
+			return reflect.ValueOf(out), nil
+		}
+		out := make([]float64, count)
+		for i := range out {
+			out[i] = math.Float64frombits(le64(b[i*8:]))
+		}
+		return reflect.ValueOf(out), nil
+	}
+
 	out := reflect.MakeSlice(sliceType, 0, 0)
 	offset, ends := t.PayloadOffset, t.PayloadOffset+t.PayloadLength
 	var previous *ParsedTdu
@@ -332,10 +358,32 @@ func (p *Parser) typed(t *ParsedTdu, depth int) (any, error) {
 			return p.typedTuple(t, tru.SubTypes, depth)
 		}
 		return nil, parseErr("Unsupported typed value with TRU identifier 0x%02x.", uint8(tru.Kind))
+	case TensorType:
+		return p.tensor(t, tru)
 	case TruTypeDef:
 		return p.defined(t, tru, depth)
 	}
 	return nil, parseErr("Unknown TRU %v.", t.Metadata)
+}
+
+// tensor reads a tensor: the descriptor gives the element type and the shape, and the content
+// is the elements and nothing else. A tensor is one object, so it is bounded by the allocation
+// limit (checked before anything is read) and not by the collection limit.
+func (p *Parser) tensor(t *ParsedTdu, tru TensorType) (any, error) {
+	if !tru.IsFixed() {
+		return nil, parseErr("A tensor value needs a descriptor with a fixed rank and fixed sizes; received %s.", tru)
+	}
+	length, ok := tru.ContentLength()
+	if !ok {
+		return nil, limitErr("Decoded tensor allocation of %s exceeds the %d-byte limit.", tru, p.Limits.MaximumAllocationSize)
+	}
+	if err := ensureAllocation(length, p.Limits.MaximumAllocationSize, "tensor"); err != nil {
+		return nil, err
+	}
+	if t.PayloadLength != length {
+		return nil, parseErr("Tensor content is %d bytes; %s requires exactly %d.", t.PayloadLength, tru, length)
+	}
+	return decodeTensor(tru.Element, tru.Sizes, t.Payload()), nil
 }
 
 func (p *Parser) defined(t *ParsedTdu, tru TruTypeDef, depth int) (any, error) {

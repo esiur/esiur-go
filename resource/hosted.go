@@ -12,9 +12,13 @@ import (
 
 // HostedProperty is one exported property of a hosted type.
 type HostedProperty struct {
-	Name     string
+	Name string
+	// GoName is the name of the Go field.
+	GoName   string
 	ReadOnly bool
 	Type     reflect.Type
+	// Declared is the type peers are shown: the Go type's, or the tensor of the `tensor` tag.
+	Declared data.Tru
 	field    []int
 }
 
@@ -27,6 +31,9 @@ type HostedFunction struct {
 	WithCtx    bool
 	ReturnsErr bool
 	HasResult  bool
+	// Returns and Arguments are the types peers are shown (see FunctionTyper).
+	Returns   data.Tru
+	Arguments []data.Tru
 }
 
 // HostedEvent is one exported event of a hosted type.
@@ -34,7 +41,9 @@ type HostedEvent struct {
 	Name          string
 	AutoDelivered bool
 	Type          reflect.Type
-	field         []int
+	// Declared is the type peers are shown: the Go type's, or the tensor of the `tensor` tag.
+	Declared data.Tru
+	field    []int
 }
 
 // HostedType is a hosted Go type's exported surface: its members by wire index, and the
@@ -54,8 +63,54 @@ func (h *HostedType) Name() string { return h.Info.Name }
 var (
 	contextType = reflect.TypeOf((*context.Context)(nil)).Elem()
 	errorType   = reflect.TypeOf((*error)(nil)).Elem()
-	excluded    = map[string]bool{"Create": true, "Handle": true, "Description": true, "FunctionNames": true}
+	excluded    = map[string]bool{"Create": true, "Handle": true, "Description": true, "FunctionNames": true, "FunctionTypes": true}
 )
+
+// Signature declares the wire types of a function where the Go types do not say enough: a
+// *data.Tensor[float32] is a Tensor<Float32> of any rank, and has no shape of its own. A nil
+// entry keeps the type of the Go signature.
+type Signature struct {
+	Returns   data.Tru
+	Arguments []data.Tru
+}
+
+// FunctionTyper is implemented by a resource type that declares the wire types of some
+// functions: it maps Go method names to their signatures.
+//
+//	func (*Model) FunctionTypes() map[string]resource.Signature {
+//		batch := data.T.Tensor(data.T.F32, data.Free, 4)
+//		return map[string]resource.Signature{"Scale": {Returns: batch, Arguments: []data.Tru{batch}}}
+//	}
+type FunctionTyper interface {
+	FunctionTypes() map[string]Signature
+}
+
+// declaredType is the wire type of a property or event field: the type of its Go value, with
+// the shape its `tensor` tag declares. The tag is the shape alone ("[2,3]", "[*,768]") on a
+// *data.Tensor[E] field, whose element type is the one of E, and the whole type
+// ("Float32[2,3]") on a field that holds any tensor.
+func declaredType(f reflect.StructField, vt reflect.Type, types *data.TypeRegistry) (data.Tru, error) {
+	tag, ok := f.Tag.Lookup("tensor")
+	if !ok {
+		return data.TruOf(vt, types), nil
+	}
+	element, typed := data.TensorElementOf(vt)
+	if !typed && vt.Kind() != reflect.Interface {
+		return nil, fmt.Errorf("esiur: %s is declared a tensor and holds %s; a tensor member holds a *data.Tensor", f.Name, vt)
+	}
+	text := strings.TrimSpace(tag)
+	if typed && (text == "" || strings.HasPrefix(text, "[")) {
+		text = element.String() + text
+	}
+	declared, err := data.ParseTensorType(text)
+	if err != nil {
+		return nil, fmt.Errorf("esiur: %s: %w", f.Name, err)
+	}
+	if typed && declared.Element != element {
+		return nil, fmt.Errorf("esiur: %s holds %s elements and is declared %s", f.Name, element, declared)
+	}
+	return declared, nil
+}
 
 // FunctionNamer is implemented by a resource type that exports some functions under other names
 // than LowerCamel of the Go method name: it maps Go method names to exported names.
@@ -143,14 +198,18 @@ func describe(t reflect.Type, id uint64, types *data.TypeRegistry, nameOf data.N
 			}
 			seen["p:"+name] = true
 			vt := reflect.New(f.Type).Interface().(propertyField).valueType()
-			hp := HostedProperty{Name: name, ReadOnly: opts["readonly"], Type: vt, field: f.Index}
+			declared, err := declaredType(f, vt, types)
+			if err != nil {
+				return nil, err
+			}
+			hp := HostedProperty{Name: name, GoName: f.Name, ReadOnly: opts["readonly"], Type: vt, Declared: declared, field: f.Index}
 			flags := 0
 			if hp.ReadOnly {
 				flags = data.PropertyReadOnly
 			}
 			pi := data.PropertyDefInfo{
 				MemberDefInfo: data.MemberDefInfo{Index: len(h.Properties), Name: name, Flags: flags},
-				ValueType:     data.TruOf(vt, types),
+				ValueType:     declared,
 			}
 			if doc := f.Tag.Get("doc"); doc != "" {
 				pi.Description = &doc
@@ -164,14 +223,18 @@ func describe(t reflect.Type, id uint64, types *data.TypeRegistry, nameOf data.N
 			}
 			seen["e:"+name] = true
 			vt := reflect.New(f.Type).Interface().(eventField).valueType()
-			he := HostedEvent{Name: name, AutoDelivered: opts["auto"], Type: vt, field: f.Index}
+			declared, err := declaredType(f, vt, types)
+			if err != nil {
+				return nil, err
+			}
+			he := HostedEvent{Name: name, AutoDelivered: opts["auto"], Type: vt, Declared: declared, field: f.Index}
 			flags := 0
 			if he.AutoDelivered {
 				flags = data.EventAutoDelivered
 			}
 			ei := data.EventDefInfo{
 				MemberDefInfo: data.MemberDefInfo{Index: len(h.Events), Name: name, Flags: flags},
-				ArgumentType:  data.TruOf(vt, types),
+				ArgumentType:  declared,
 			}
 			if arg := f.Tag.Get("arg"); arg != "" {
 				ei.ArgumentName = &arg
@@ -187,6 +250,10 @@ func describe(t reflect.Type, id uint64, types *data.TypeRegistry, nameOf data.N
 	renames := map[string]string{}
 	if n, ok := reflect.New(st).Interface().(FunctionNamer); ok {
 		renames = n.FunctionNames()
+	}
+	signatures := map[string]Signature{}
+	if n, ok := reflect.New(st).Interface().(FunctionTyper); ok {
+		signatures = n.FunctionTypes()
 	}
 	var skip map[string]bool
 	if t.Implements(reflect.TypeOf((*Store)(nil)).Elem()) {
@@ -232,15 +299,28 @@ func describe(t reflect.Type, id uint64, types *data.TypeRegistry, nameOf data.N
 		if hf.HasResult {
 			returns = data.TruOf(result, types)
 		}
+		signature := signatures[m.Name]
+		if signature.Returns != nil {
+			returns = signature.Returns
+		}
+		if len(signature.Arguments) > len(hf.Params) {
+			return nil, fmt.Errorf("esiur: %s.%s takes %d arguments and declares %d", st.Name(), m.Name, len(hf.Params), len(signature.Arguments))
+		}
+		hf.Returns = returns
 		fi := data.FunctionDefInfo{
 			MemberDefInfo: data.MemberDefInfo{Index: len(h.Functions), Name: hf.Name},
 			ReturnType:    returns,
 			Arguments:     []data.ArgumentDefInfo{},
 		}
 		for p, pt := range hf.Params {
+			declared := data.TruOf(pt, types)
+			if p < len(signature.Arguments) && signature.Arguments[p] != nil {
+				declared = signature.Arguments[p]
+			}
+			hf.Arguments = append(hf.Arguments, declared)
 			fi.Arguments = append(fi.Arguments, data.ArgumentDefInfo{
 				MemberDefInfo: data.MemberDefInfo{Index: p, Name: fmt.Sprintf("arg%d", p)},
-				ValueType:     data.TruOf(pt, types),
+				ValueType:     declared,
 			})
 		}
 		h.Functions = append(h.Functions, hf)
@@ -256,6 +336,9 @@ func describe(t reflect.Type, id uint64, types *data.TypeRegistry, nameOf data.N
 		info.Events = []data.EventDefInfo{}
 	}
 	info.Constants = []data.ConstantDefInfo{}
+	if err := data.CheckMemberLimits(info); err != nil {
+		return nil, err
+	}
 	sig, err := data.TypeDefSignature(info, nameOf)
 	if err != nil {
 		return nil, err
@@ -281,6 +364,11 @@ func (f *HostedFunction) Call(ctx context.Context, r Resource, args []any) (any,
 		if i < len(args) {
 			arg = args[i]
 		}
+		if i < len(f.Arguments) {
+			if err := data.CheckTensor(fmt.Sprintf("Argument `arg%d` of `%s`", i, f.Name), f.Arguments[i], arg); err != nil {
+				return nil, err
+			}
+		}
 		v, err := data.Convert(arg, pt)
 		if err != nil {
 			return nil, fmt.Errorf("esiur: argument %d of %s: %w", i, f.Name, err)
@@ -291,6 +379,9 @@ func (f *HostedFunction) Call(ctx context.Context, r Resource, args []any) (any,
 	var result any
 	if f.HasResult {
 		result = out[0].Interface()
+		if err := data.CheckTensor(fmt.Sprintf("Return value of `%s`", f.Name), f.Returns, result); err != nil {
+			return nil, err
+		}
 	}
 	if f.ReturnsErr {
 		if e := out[len(out)-1]; !e.IsNil() {

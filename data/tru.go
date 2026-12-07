@@ -34,6 +34,8 @@ const (
 	TruRecord   TruIdentifier = 0x15
 	TruList     TruIdentifier = 0x16
 	TruMap      TruIdentifier = 0x17
+	// TruFloat16 is valid only as the element type of a tensor.
+	TruFloat16 TruIdentifier = 0x18
 
 	TruLocalType8   TruIdentifier = 0x40
 	TruRemoteType8  TruIdentifier = 0x41
@@ -45,6 +47,8 @@ const (
 	TruRemoteType64 TruIdentifier = 0x47
 
 	TruTypedList TruIdentifier = 0x48
+	// TruTensor is followed by an element type, a rank and the sizes (see TensorType).
+	TruTensor TruIdentifier = 0x49
 
 	TruTuple2   TruIdentifier = 0x50
 	TruTypedMap TruIdentifier = 0x51
@@ -63,7 +67,7 @@ var truNames = map[TruIdentifier]string{
 	TruString: "String", TruRawData: "RawData", TruResource: "Resource", TruRecord: "Record",
 	TruList: "List", TruMap: "Map", TruTypedList: "TypedList", TruTypedMap: "TypedMap",
 	TruTuple2: "Tuple2", TruTuple3: "Tuple3", TruTuple4: "Tuple4", TruTuple5: "Tuple5",
-	TruTuple6: "Tuple6", TruTuple7: "Tuple7",
+	TruTuple6: "Tuple6", TruTuple7: "Tuple7", TruFloat16: "Float16", TruTensor: "Tensor",
 }
 
 func (id TruIdentifier) String() string {
@@ -290,7 +294,15 @@ func parseTru(data []byte, offset, ends, depth, maxDepth int) (Tru, int, error) 
 	id := TruIdentifier(header & 0x7F)
 
 	if header&0x40 == 0 {
+		if id == TruFloat16 {
+			return nil, 0, parseErr("Float16 is valid only as the element type of a tensor.")
+		}
 		return TruPrimitive{Kind: id, IsNullable: nullable}, 1, nil
+	}
+
+	// A tensor has bytes after its sub-type, so it is read before the general composite rule.
+	if id == TruTensor {
+		return parseTensorType(data, start, ends, nullable, depth, maxDepth)
 	}
 
 	subCount := int((header >> 3) & 0x7)
@@ -324,7 +336,7 @@ func parseTru(data []byte, offset, ends, depth, maxDepth int) (Tru, int, error) 
 // TruTypes is the namespace of ready-made Trus exposed as T: T.I32, T.List(T.String), ...
 type TruTypes struct {
 	Void, Dynamic, Bool, Char, U8, I8, U16, I16, U32, I32, U64, I64, U128, I128,
-	F32, F64, Decimal, String, RawData, DateTime, Resource, Record, DynList, DynMap TruPrimitive
+	F16, F32, F64, Decimal, String, RawData, DateTime, Resource, Record, DynList, DynMap TruPrimitive
 }
 
 // List is a typed list of element.
@@ -359,7 +371,7 @@ var T = TruTypes{
 	Void: prim(TruVoid), Dynamic: prim(TruDynamic), Bool: prim(TruBool), Char: prim(TruChar),
 	U8: prim(TruUInt8), I8: prim(TruInt8), U16: prim(TruUInt16), I16: prim(TruInt16),
 	U32: prim(TruUInt32), I32: prim(TruInt32), U64: prim(TruUInt64), I64: prim(TruInt64),
-	U128: prim(TruUInt128), I128: prim(TruInt128), F32: prim(TruFloat32), F64: prim(TruFloat64),
+	U128: prim(TruUInt128), I128: prim(TruInt128), F16: prim(TruFloat16), F32: prim(TruFloat32), F64: prim(TruFloat64),
 	Decimal: prim(TruDecimal), String: prim(TruString), RawData: prim(TruRawData),
 	DateTime: prim(TruDateTime), Resource: prim(TruResource), Record: prim(TruRecord),
 	DynList: prim(TruList), DynMap: prim(TruMap),

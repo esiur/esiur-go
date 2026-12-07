@@ -24,7 +24,9 @@ import (
 //	time.Time                    DateTime (100 ns ticks since 0001-01-01 UTC)
 //	UUID, Decimal, Int128, ...   UUID, Decimal128, Int128, UInt128, Char16
 //	[]any, Map                   List, Map (self-describing)
-//	[]T, map[K]V                 Typed (0x80) TypedList<T> / TypedMap<K,V> (keys sorted)
+//	[]T, map[K]V                 Typed (0x80) TypedList<T> / TypedMap<K,V> (keys sorted); a list
+//	                             of Float32 or Float64 is one packed block of little-endian elements
+//	*Tensor[E]                   Typed with a Tensor descriptor, then the elements
 //	TypedList/TypedMap/TypedTuple  Typed with the declared metadata
 //	Tru                          TRU (0x82)
 //	IndexedStructure             Typed TypedMap<UInt8, Dynamic>, sparse
@@ -195,6 +197,14 @@ func (c *Composer) tdu(value any, depth int) *ctdu {
 		return c.typedTuple(v, depth)
 	case *TypedTuple:
 		return c.typedTuple(*v, depth)
+	case AnyTensor:
+		if v.isNil() {
+			return fixed(IDNull, nil)
+		}
+		if err := v.Validate(); err != nil {
+			panic(composeError{err})
+		}
+		return c.make(IDTyped, v.Bytes(), v.Type())
 	case Tru:
 		return c.make(IDTru, c.truBytes(v), nil)
 	case *TypeDefInfo:
@@ -462,6 +472,10 @@ func (c *Composer) typedArray(values reflect.Value, element Tru, depth int) []by
 		return out
 	}
 
+	if width := packedFloatSize(element); width != 0 {
+		return packFloats(values, n, width)
+	}
+
 	var payload []byte
 	var previous *ctdu
 	for i := 0; i < n; i++ {
@@ -478,6 +492,67 @@ func (c *Composer) typedArray(values reflect.Value, element Tru, depth int) []by
 		previous = t
 	}
 	return payload
+}
+
+// packedFloatSize is the element width of a list that travels as one packed block: Float32 or
+// Float64, not nullable. It is 0 for every other element type.
+func packedFloatSize(element Tru) int {
+	if element.Nullable() {
+		return 0
+	}
+	switch element.Identifier() {
+	case TruFloat32:
+		return 4
+	case TruFloat64:
+		return 8
+	}
+	return 0
+}
+
+const canonicalNaN32 = 0x7FC00000
+
+// packFloats writes the content of a packed float list. A []float32 or []float64 of the
+// element type is written as it is; any other number is converted, an overflow to infinity.
+func packFloats(values reflect.Value, n, width int) []byte {
+	out := make([]byte, n*width)
+	if n == 0 {
+		return out
+	}
+	switch v := values.Interface().(type) {
+	case []float32:
+		if width == 4 {
+			for i, f := range v {
+				binary.LittleEndian.PutUint32(out[i*4:], math.Float32bits(f))
+			}
+			return out
+		}
+	case []float64:
+		if width == 8 {
+			for i, f := range v {
+				binary.LittleEndian.PutUint64(out[i*8:], math.Float64bits(f))
+			}
+			return out
+		}
+	}
+	for i := 0; i < n; i++ {
+		item := values.Index(i).Interface()
+		if f32, ok := item.(float32); ok && width == 4 {
+			binary.LittleEndian.PutUint32(out[i*4:], math.Float32bits(f32))
+			continue
+		}
+		f, ok := asFloat(item)
+		if _, isBool := item.(bool); !ok || isBool {
+			fail("typed Float%d values must be numbers; received %T", width*8, item)
+		}
+		if width == 8 {
+			binary.LittleEndian.PutUint64(out[i*8:], math.Float64bits(f))
+		} else if math.IsNaN(f) {
+			binary.LittleEndian.PutUint32(out[i*4:], canonicalNaN32)
+		} else {
+			binary.LittleEndian.PutUint32(out[i*4:], math.Float32bits(float32(f)))
+		}
+	}
+	return out
 }
 
 func (c *Composer) typedMap(key, value Tru, entries Map, depth int) *ctdu {

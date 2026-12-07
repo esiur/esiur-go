@@ -34,6 +34,8 @@ type indexedMember struct {
 	field []int
 	name  string
 	typed bool
+	// u16: an integer field written as an unsigned integer of at most 16 bits.
+	u16 bool
 }
 
 var indexedCache sync.Map // reflect.Type -> []indexedMember
@@ -61,8 +63,11 @@ func indexedMembers(t reflect.Type) []indexedMember {
 		seen[index] = f.Name
 		m := indexedMember{index: index, field: f.Index, name: f.Name}
 		for _, opt := range parts[1:] {
-			if strings.TrimSpace(opt) == "typed" {
+			switch strings.TrimSpace(opt) {
+			case "typed":
 				m.typed = true
+			case "u16":
+				m.u16 = true
 			}
 		}
 		members = append(members, m)
@@ -100,7 +105,13 @@ func toIndexedMap(v reflect.Value) TypedMap {
 			continue
 		}
 		var item any
-		if m.typed {
+		if m.u16 {
+			n := fv.Int()
+			if n < 0 || n > 0xFFFF {
+				fail("%s.%s is %d, outside 0 to 65535", v.Type().Name(), m.name, n)
+			}
+			item = uint16(n)
+		} else if m.typed {
 			item = fv.Interface()
 		} else {
 			item = prepareIndexed(fv)

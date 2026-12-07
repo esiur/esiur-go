@@ -34,6 +34,9 @@ go get github.com/esiur/esiur-go
 | Remote resources (`ep.RemoteResource`): attach/get, TypeDef fetching, property snapshots and notifications, calls, writes, ref-counted event subscriptions, resource references (including cycles) | Done. Not yet: streaming functions, historical replay, reattach, TypeDef sync, records/enums from a peer's TypeDefs |
 | Hosting (`resource`): `Base`, `Property[T]`, `Event[T]`, exported methods, `Instance`, `Warehouse`, `MemoryStore`, permissions managers | Done. Not yet: static functions, historical members, persistent stores |
 | Server-side handlers: attach, detach, link lookup, TypeDef by id / by resource, invoke, set property, subscribe, unsubscribe | Done. Answered `NotImplemented`: reattach, TypeDef sync, query, create/delete/move, streams, journal |
+| Tensors: `data.Tensor[E]`, `data.TensorType`, `data.T.Tensor`, Float16 elements, packed lists of `float32`/`float64`, declared shapes checked on properties, arguments, events and return values | Done, checked against the shared `tensor-v1.json` vectors and a live esiur-ts peer. Not yet: casting a slice to a declared tensor, the JSON form |
+| Region updates: `Instance.ModifiedRegion`, `resource.RegionStore`, `PropertyRegionModified` on both sides | Done, both directions against esiur-ts. A proxy that misses an update detaches and attaches again (no reattach yet). No journal, so regions are not recorded |
+| Protocol version 2 and 16-bit member indexes | Done. A peer that states another version, or none, is refused in the handshake |
 | Transports: WebSocket (subprotocol `EP`, via `github.com/coder/websocket`) and TCP, client and server | Done. HTTP long-poll not started |
 | Authentication: `password-sha3-v1` in all three modes | Done, both directions against esiur-ts |
 | Encryption: `aes-gcm` (AES-256-GCM records, HKDF-SHA256 keys) | Done, both directions against esiur-ts. Not yet: address-bound mode |
@@ -52,7 +55,8 @@ The Go type of a value picks its wire type, the way esiur-dotnet does:
 | `time.Time` | DateTime (100 ns ticks, UTC) |
 | `data.UUID`, `data.Decimal`, `data.Int128`, `data.UInt128`, `data.Char16` | UUID, Decimal128, Int128, UInt128, Char16 |
 | `[]any`, `data.Map` | List, Map (self-describing; `Map` keeps order) |
-| `[]T`, `map[K]V` | TypedList\<T\>, TypedMap\<K,V\> (keys sorted) |
+| `[]T`, `map[K]V` | TypedList\<T\>, TypedMap\<K,V\> (keys sorted); `[]float32` and `[]float64` are one packed block of little-endian elements |
+| `*data.Tensor[E]` (`Shape []int`, `Data []E`) | Tensor: a descriptor, then the raw little-endian elements. Decodes to the `*data.Tensor[E]` of its element type, `E` being `bool`, an integer of 8 to 64 bits, `float32`, `float64` or `data.Float16` |
 | `data.TypedList`, `data.TypedMap`, `data.TypedTuple` | typed values with explicit Trus (`data.T.I32`, `data.T.List(...)`) |
 | `data.Tru`, `*data.TypeDefInfo` | TRU, TypeDef |
 | registered struct / named integer | record / enum (`TypeRegistry.RegisterRecord`, `RegisterEnum`) |
@@ -96,6 +100,38 @@ value, an error, or both. Peers address members by index, so add or remove them 
 with their clients. Names are lower camel case by default; an `esiur:"name"` tag renames a field,
 and `FunctionNames() map[string]string` renames methods. By default a peer may attach, read and
 call but not write; register a `security.PermissionsManager` to decide otherwise.
+
+### Tensors and region updates
+
+```go
+type Model struct {
+	resource.Base
+	Weights resource.Property[*data.Tensor[float32]] `tensor:"[2,3]"`
+	Batch   resource.Property[*data.Tensor[float32]] `tensor:"[*,4]"` // * is a free dimension
+}
+
+m.Weights.Set(&data.Tensor[float32]{Shape: []int{2, 3}, Data: []float32{0.5, 0.25, 1, 2, 3, 4}})
+
+// Change one row in place, then send only that row.
+weights := m.Weights.Get()
+copy(weights.Data[3:6], []float32{7, 7, 7})
+m.Instance().ModifiedRegion("weights", []int{1, 0}, []int{1, 3})
+```
+
+A tensor travels as its raw little-endian elements after a small header. The Go type gives the
+element type and the `tensor` tag the shape; without the tag a member takes any rank. A member
+of the interface type `data.AnyTensor` holds a tensor of any element type (its tag is then the
+whole type, `tensor:"Float32[2,3]"`), and `data.TensorData[float32](value)` reads a tensor that
+arrived as a dynamic value, as from a proxy. A method declares the shapes of its arguments and
+results with `FunctionTypes() map[string]resource.Signature`. A tensor that does not fit its declaration is
+refused where it is assigned, passed or returned (``Property `weights` is declared
+Tensor<Float32>[2,3] and cannot hold Tensor<Float32>[2,4].``): `Property.Set` and `Event.Emit`
+panic with a `*data.TensorDeclarationError`, and `Property.TrySet` returns it.
+
+On a proxy, a region update is written into the tensor the proxy holds, so the elements of a
+tensor read from `RemoteResource.Get` can change while you look at them: read them inside
+`RemoteResource.View`, or `Copy` the tensor. A proxy that missed an update notices on the next
+region update, detaches and attaches again, and then holds the current tensor.
 
 ## Using remote resources
 
@@ -153,7 +189,8 @@ go test ./...
 ```
 
 The vector tests compare against fixtures generated from esiur-ts (shared with esiur-python and
-regenerated by its `tools/gen-*.mjs`). The interop tests in `ep` start a real esiur-ts server and
+regenerated by its `tools/gen-*.mjs`). `data/testdata/tensor-v1.json` is a copy of
+`test/conformance/fixtures/tensor-v1.json` in esiur-ts, the vector set every Esiur library reads. The interop tests in `ep` start a real esiur-ts server and
 client from `tools/ts-test-*.mjs`; set `ESIUR_TS_PATH` if esiur-ts is not checked out next to this
 repository (it needs `npm install` there).
 

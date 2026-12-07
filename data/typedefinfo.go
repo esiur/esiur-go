@@ -1,5 +1,7 @@
 package data
 
+import "fmt"
+
 // TypeDefKind says what a type definition describes.
 type TypeDefKind uint8
 
@@ -76,10 +78,40 @@ const (
 	ArgumentVariadic = 0x02
 )
 
+// A member index is 16 bits wide on the wire, and members are numbered per kind. A constant is
+// named by one byte, the form an enum value has on the wire.
+const (
+	MaximumMembers   = 65536
+	MaximumConstants = 256
+)
+
+// CheckMemberLimits refuses a type with more members of one kind than an index can name.
+func CheckMemberLimits(info *TypeDefInfo) error {
+	name := info.Name
+	if info.Namespace != nil && *info.Namespace != "" {
+		name = *info.Namespace + "." + name
+	}
+	for _, kind := range []struct {
+		count, limit int
+		name         string
+	}{
+		{len(info.Properties), MaximumMembers, "properties"},
+		{len(info.Functions), MaximumMembers, "functions"},
+		{len(info.Events), MaximumMembers, "events"},
+		{len(info.Constants), MaximumConstants, "constants"},
+	} {
+		if kind.count > kind.limit {
+			return fmt.Errorf("%s has more than %d %s.", name, kind.limit, kind.name)
+		}
+	}
+	return nil
+}
+
 // MemberDefInfo is what every member kind (property, function, event, constant, argument) shares.
 type MemberDefInfo struct {
 	Indexed
-	Index int    `idx:"0x00"`
+	// Index is the member's position within its kind, 0 to 65535.
+	Index int    `idx:"0x00,u16"`
 	Name  string `idx:"0x01"`
 	// Flags is the raw flags byte; interpret it with the member kind's flag constants.
 	Flags int `idx:"0x02"`

@@ -272,6 +272,12 @@ func (h *hostedSession) attach(callbackID uint32, tdu *data.ParsedTdu) error {
 
 func (h *hostedSession) watch(id uint32, instance *resource.Instance) {
 	stopProperty := instance.OnPropertyModified(func(change resource.PropertyModified) {
+		if change.Region != nil {
+			// Only the part that changed, and the age it builds on.
+			h.notify(packet.PropertyRegionModified, id, change.Cursor, change.RecordedAt, change.Index,
+				regionValues(change.BaseAge, *change.Region)...)
+			return
+		}
 		h.notify(packet.PropertyModified, id, change.Cursor, change.RecordedAt, change.Index, change.Value)
 	})
 	stopEvent := instance.OnEventOccurred(func(o resource.EventOccurred) {
@@ -291,8 +297,25 @@ func (h *hostedSession) watch(id uint32, instance *resource.Instance) {
 	h.mu.Unlock()
 }
 
-func (h *hostedSession) notify(action uint8, id uint32, cursor resource.Cursor, at time.Time, index int, value any) {
-	if err := h.conn.SendNotification(action, int64(id), cursor.Generation[:], cursor.Revision, at, index, value); err != nil {
+// notificationValues is the values of a PropertyModified, PropertyRegionModified or
+// EventOccurred notification: the resource, the cursor and time of the change, the member's
+// index (16 bits wide, in the fewest bytes), then what the notification carries.
+func notificationValues(id uint32, cursor resource.Cursor, at time.Time, index int, values ...any) []any {
+	return append([]any{id, cursor.Generation[:], cursor.Revision, at, uint16(index)}, values...)
+}
+
+// regionValues is what a PropertyRegionModified carries after the member's index: the age the
+// region builds on, where it starts, and its elements.
+func regionValues(baseAge uint64, region data.TensorRegion) []any {
+	offset := make([]uint32, len(region.Offset))
+	for i, start := range region.Offset {
+		offset[i] = uint32(start)
+	}
+	return []any{baseAge, offset, region.Value}
+}
+
+func (h *hostedSession) notify(action uint8, id uint32, cursor resource.Cursor, at time.Time, index int, values ...any) {
+	if err := h.conn.SendNotification(action, notificationValues(id, cursor, at, index, values...)...); err != nil {
 		// A value this peer cannot be sent must not stop the others from being told.
 		log.Printf("esiur: could not send a notification of resource %d: %v", id, err)
 	}
@@ -488,6 +511,11 @@ func (h *hostedSession) setProperty(callbackID uint32, tdu *data.ParsedTdu) erro
 	}
 	apply := func(value any) error {
 		if err := instance.SetValue(int(position), value); err != nil {
+			// A tensor the property's declaration does not accept: the message names the member.
+			var declaration *data.TensorDeclarationError
+			if errors.As(err, &declaration) {
+				return h.conn.SendError(core.Exception, callbackID, core.RuntimeException, declaration.Message)
+			}
 			return refuse(core.ParseError, "%v", err)
 		}
 		return h.conn.SendReply(packet.ReplyCompleted, callbackID)

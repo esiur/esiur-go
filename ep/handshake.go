@@ -18,9 +18,32 @@ import (
 
 // Handshake code runs on the reader goroutine (or the deadline timer) with inMu held.
 
+// ProtocolVersion is the version of the EP protocol this library speaks. It travels in the
+// Version header of the handshake; a peer that states no version speaks version 1.
+const ProtocolVersion = 2
+
+const protocolVersionUnstated = 1
+
+// requireProtocolVersion refuses a peer of another protocol version, naming both, instead of
+// failing at the first value the other side cannot parse.
+func requireProtocolVersion(headers map[uint8]any) error {
+	var stated any = protocolVersionUnstated
+	if v := headers[packet.HeaderVersion]; v != nil {
+		stated = v
+	}
+	if _, isBool := stated.(bool); !isBool {
+		if n, ok := data.ToInt64(stated); ok && n == ProtocolVersion {
+			return nil
+		}
+	}
+	return core.ManagementError(core.NotSupported,
+		"Protocol version mismatch: this peer speaks version %d and the remote peer speaks version %v.", ProtocolVersion, stated)
+}
+
 func (c *Connection) limitHeaders() map[uint8]any {
 	p := c.parser
 	return map[uint8]any{
+		packet.HeaderVersion:                    ProtocolVersion,
 		packet.HeaderMaximumPacketSize:          p.MaximumPacketSize,
 		packet.HeaderMaximumAllocationSize:      p.MaximumAllocationSize,
 		packet.HeaderMaximumCollectionItems:     p.MaximumCollectionItems,
@@ -105,7 +128,7 @@ func (c *Connection) parseAuthHeaders(p *packet.AuthPacket) (map[uint8]any, any,
 		return nil, nil, err
 	}
 	if value == nil {
-		return map[uint8]any{}, nil, nil
+		return map[uint8]any{}, nil, requireProtocolVersion(nil)
 	}
 	entries, ok := data.MapEntries(value)
 	if !ok {
@@ -118,6 +141,9 @@ func (c *Connection) parseAuthHeaders(p *packet.AuthPacket) (map[uint8]any, any,
 			return nil, nil, malformed("Authentication header keys must be bytes.")
 		}
 		headers[uint8(k)] = e.Value
+	}
+	if err := requireProtocolVersion(headers); err != nil {
+		return nil, nil, err
 	}
 	authData := headers[packet.HeaderAuthenticationData]
 	delete(headers, packet.HeaderAuthenticationData)

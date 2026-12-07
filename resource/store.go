@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/esiur/esiur-go/data"
 )
 
 // Store is a resource that keeps other resources and resolves their links. A store is put at a
@@ -24,6 +26,13 @@ type Store interface {
 	Modify(r Resource, index int, value any, age uint64, date time.Time)
 	// Remove forgets r; false if this store was not keeping it.
 	Remove(ctx context.Context, r Resource) (bool, error)
+}
+
+// RegionStore is a Store that can write down a part of a tensor. When part of a kept resource's
+// tensor property changes, such a store is told the part (region) and the whole tensor after the
+// change (value); any other store gets the whole tensor through Modify.
+type RegionStore interface {
+	ModifyRegion(r Resource, index int, region data.TensorRegion, value any, age uint64, date time.Time)
 }
 
 // MemoryStore keeps its resources in memory. Besides its links, a resource can be resolved as

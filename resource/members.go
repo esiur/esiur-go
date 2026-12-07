@@ -4,15 +4,23 @@ import (
 	"log"
 	"reflect"
 	"sync"
+
+	"github.com/esiur/esiur-go/data"
 )
 
 // Property is a property that tells its resource's Instance when it changes, so attached peers
 // are notified. Read it with Get and change it with Set.
+//
+// A tensor property is a Property[*data.Tensor[E]], such as Property[*data.Tensor[float32]]:
+// the element type is the one of E, and the field's tag declares the shape, `tensor:"[2,3]"`,
+// or `tensor:"[*,768]"` with a free size. Without the tag the property takes any rank.
 type Property[T any] struct {
 	mu       sync.RWMutex
 	value    T
 	instance *Instance
 	index    int
+	name     string
+	declared data.Tru
 }
 
 // Get returns the current value.
@@ -22,15 +30,32 @@ func (p *Property[T]) Get() T {
 	return p.value
 }
 
-// Set changes the value and notifies the peers attached to the resource.
+// Set changes the value and notifies the peers attached to the resource. It panics with a
+// *data.TensorDeclarationError when the value is a tensor the property's declaration does not
+// accept; TrySet returns that error instead.
 func (p *Property[T]) Set(value T) {
+	if err := p.TrySet(value); err != nil {
+		panic(err)
+	}
+}
+
+// TrySet is Set that returns the error of a tensor the declaration does not accept. The
+// property keeps its value then, and nobody is notified.
+func (p *Property[T]) TrySet(value T) error {
 	p.mu.Lock()
+	if p.declared != nil {
+		if err := data.CheckTensor("Property `"+p.name+"`", p.declared, any(value)); err != nil {
+			p.mu.Unlock()
+			return err
+		}
+	}
 	p.value = value
 	instance, index := p.instance, p.index
 	p.mu.Unlock()
 	if instance != nil {
 		instance.modified(index, value)
 	}
+	return nil
 }
 
 // Init sets the value without notifying anyone (for initial values).
@@ -43,19 +68,23 @@ func (p *Property[T]) Init(value T) {
 func (p *Property[T]) bind(instance *Instance, index int) {
 	p.mu.Lock()
 	p.instance, p.index = instance, index
+	p.name, p.declared = "", nil
+	if instance != nil {
+		p.name, p.declared = instance.Type.Properties[index].Name, instance.Type.Properties[index].Declared
+	}
 	p.mu.Unlock()
 }
 
 func (p *Property[T]) getAny() any { return p.Get() }
 
-func (p *Property[T]) setAny(v reflect.Value) {
+func (p *Property[T]) setAny(v reflect.Value) error {
 	var value T
 	if v.IsValid() {
 		if x, ok := v.Interface().(T); ok {
 			value = x
 		}
 	}
-	p.Set(value)
+	return p.TrySet(value)
 }
 
 func (p *Property[T]) valueType() reflect.Type { return reflect.TypeOf((*T)(nil)).Elem() }
@@ -63,21 +92,32 @@ func (p *Property[T]) valueType() reflect.Type { return reflect.TypeOf((*T)(nil)
 type propertyField interface {
 	bind(*Instance, int)
 	getAny() any
-	setAny(reflect.Value)
+	setAny(reflect.Value) error
 	valueType() reflect.Type
 }
 
-// Event is an exported event. Raise it with Emit.
+// Event is an exported event. Raise it with Emit. An event of tensors declares them like a
+// property does, with the `tensor` tag.
 type Event[T any] struct {
 	mu        sync.Mutex
 	instance  *Instance
 	index     int
+	name      string
+	declared  data.Tru
 	listeners []*func(T)
 }
 
-// Emit raises the event: local listeners run, then attached peers that want it are told.
+// Emit raises the event: local listeners run, then attached peers that want it are told. It
+// panics with a *data.TensorDeclarationError when the value is a tensor the event's declaration
+// does not accept.
 func (e *Event[T]) Emit(value T) {
 	e.mu.Lock()
+	if e.declared != nil {
+		if err := data.CheckTensor("Event `"+e.name+"`", e.declared, any(value)); err != nil {
+			e.mu.Unlock()
+			panic(err)
+		}
+	}
 	listeners := append([]*func(T){}, e.listeners...)
 	instance, index := e.instance, e.index
 	e.mu.Unlock()
@@ -118,6 +158,10 @@ func (e *Event[T]) Listen(listener func(T)) (remove func()) {
 func (e *Event[T]) bind(instance *Instance, index int) {
 	e.mu.Lock()
 	e.instance, e.index = instance, index
+	e.name, e.declared = "", nil
+	if instance != nil {
+		e.name, e.declared = instance.Type.Events[index].Name, instance.Type.Events[index].Declared
+	}
 	e.mu.Unlock()
 }
 
