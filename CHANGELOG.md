@@ -27,13 +27,32 @@ release speaks protocol version 2, the version of the esiur-dotnet and esiur-ts 
 - **Member indexes** are sent in the fewest bytes, `UInt8` up to 255 and `UInt16` above. A type
   can have 65,536 properties, functions and events each and at most 256 constants.
 
+- **Tensors beyond one packet.** A node sends a tensor too large for the peer as a *head*: the
+  descriptor and no elements (`docs/tensor-large.md` of esiur-dotnet). A proxy property is then
+  unloaded; `RemoteResource.TensorHead` gives the shape and `TensorState` the state,
+  `LoadTensor(ctx, name, progress)` fetches it in chunks with the new request `GetPropertyRegion`
+  (0x6), `GetRegion(ctx, name, offset, size)` fetches one box and `UnloadTensor` gives the memory
+  back. `Config.MaximumTensorSize` loads tensors up to that size without being asked;
+  `TensorChunkSize` and `TensorFetchWindow` tune the load. A node forces heads with
+  `Config.InlineTensorLimit`.
+- **Region writes from a client.** The struct tag option `regionwritable` lets a peer change a box
+  of a tensor property with the new request `SetPropertyRegion` (0x5): `RemoteResource.SetRegion`
+  returns the new revision, and `SetRegionAt` is refused with `core.RevisionConflict` unless the
+  node is still at the given revision. A resource refuses a write by implementing
+  `resource.RegionWriteHandler`. The proxy does not change its own copy; the change comes back as
+  a region update. `Instance.UpdateRegion(name, offset, size, change)` changes a region and
+  publishes it in one step, in order with the writes of peers.
+- A request whose code this library does not know is answered with the error `NotSupported`
+  instead of silence.
+
 ### Not in this release
 
 - The casting rules: a declared tensor takes a tensor of its element type and nothing else, not a
   list of numbers. There is no JSON form.
 - The journal, the slow-subscriber rule and the shared packet. `ReattachResource` is answered
   with `NotImplemented`, so a .NET or TypeScript proxy that has to resynchronize against a Go node
-  gets that error.
+  gets that error. The region deltas of a reattach (`docs/tensor-reattach.md`) are therefore not
+  here either: a proxy resynchronizes by detaching and attaching again.
 - The tests run against esiur-ts in both directions and against the shared wire vectors. This
   release has not been run against esiur-dotnet, and not under the race detector.
 

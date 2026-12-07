@@ -63,6 +63,8 @@ var hostedHandlers = map[uint8]struct {
 	packet.InvokeFunction:      {(*hostedSession).invoke, true},
 	packet.StaticCall:          {(*hostedSession).staticCall, true},
 	packet.SetProperty:         {(*hostedSession).setProperty, false},
+	packet.SetPropertyRegion:   {(*hostedSession).setPropertyRegion, false},
+	packet.GetPropertyRegion:   {(*hostedSession).getPropertyRegion, false},
 	packet.Subscribe:           {(*hostedSession).subscribe, false},
 	packet.Unsubscribe:         {(*hostedSession).unsubscribe, false},
 }
@@ -250,35 +252,70 @@ func (h *hostedSession) attach(callbackID uint32, tdu *data.ParsedTdu) error {
 	if err := h.permit(r, security.ActionAttach, nil, core.AttachDenied); err != nil {
 		return err
 	}
-	cursor := instance.Cursor()
+	// The listeners are registered and the state is read and queued as one step with respect
+	// to the changes of the resource, so no revision falls between the snapshot and the
+	// notifications that follow it.
+	instance.Synchronize(func(cursor resource.Cursor) {
+		h.watch(id, instance)
+		// A tensor the peer's limits refuse travels as a head, so that the resource attaches
+		// whatever it holds.
+		values := make([]any, len(instance.Type.Properties))
+		for index := range values {
+			values[index] = instance.ValueOf(index)
+		}
+		h.applyHeads(values)
+		var snapshot []byte
+		if snapshot, err = h.composeSnapshot(instance, values); err == nil {
+			err = h.conn.SendReply(packet.ReplyCompleted, callbackID,
+				instance.Type.ID, cursor.Generation[:], cursor.Revision, instance.Link(), uint8(0), snapshot)
+		}
+		if err != nil {
+			h.unwatch(id)
+		}
+	})
+	return err
+}
+
+// composeSnapshot is the state of every property as an attach reply carries it: its age, the
+// time of its last change and its value, one after the other.
+func (h *hostedSession) composeSnapshot(instance *resource.Instance, values []any) ([]byte, error) {
 	composer := h.conn.Composer()
-	var snapshot []byte
-	for index := range instance.Type.Properties {
-		for _, part := range []any{int64(instance.AgeOf(index)), instance.ModifiedAt(index), instance.ValueOf(index)} {
+	snapshot := []byte{}
+	for index, value := range values {
+		for _, part := range []any{int64(instance.AgeOf(index)), instance.ModifiedAt(index), value} {
 			b, err := composer.Compose(part)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			snapshot = append(snapshot, b...)
 		}
 	}
-	if snapshot == nil {
-		snapshot = []byte{}
-	}
-	h.watch(id, instance)
-	return h.conn.SendReply(packet.ReplyCompleted, callbackID,
-		instance.Type.ID, cursor.Generation[:], cursor.Revision, instance.Link(), uint8(0), snapshot)
+	return snapshot, nil
 }
 
+func (h *hostedSession) unwatch(id uint32) {
+	h.mu.Lock()
+	stop := h.attached[id]
+	delete(h.attached, id)
+	delete(h.events, id)
+	h.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+}
+
+// watch tells the peer the changes of a resource it attached to. The listeners run inside the
+// lock that orders the changes of the resource, so the notifications are queued on the
+// connection in the order of their revisions.
 func (h *hostedSession) watch(id uint32, instance *resource.Instance) {
 	stopProperty := instance.OnPropertyModified(func(change resource.PropertyModified) {
 		if change.Region != nil {
 			// Only the part that changed, and the age it builds on.
-			h.notify(packet.PropertyRegionModified, id, change.Cursor, change.RecordedAt, change.Index,
+			h.notifyProperty(packet.PropertyRegionModified, id, change, change.Region.Value,
 				regionValues(change.BaseAge, *change.Region)...)
 			return
 		}
-		h.notify(packet.PropertyModified, id, change.Cursor, change.RecordedAt, change.Index, change.Value)
+		h.notifyProperty(packet.PropertyModified, id, change, data.AsTensor(change.Value), change.Value)
 	})
 	stopEvent := instance.OnEventOccurred(func(o resource.EventOccurred) {
 		event := instance.Type.Events[o.Index]

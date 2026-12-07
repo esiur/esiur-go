@@ -27,6 +27,7 @@ import (
 //	[]T, map[K]V                 Typed (0x80) TypedList<T> / TypedMap<K,V> (keys sorted); a list
 //	                             of Float32 or Float64 is one packed block of little-endian elements
 //	*Tensor[E]                   Typed with a Tensor descriptor, then the elements
+//	*TensorHead                  Typed with a Tensor descriptor and no elements
 //	TypedList/TypedMap/TypedTuple  Typed with the declared metadata
 //	Tru                          TRU (0x82)
 //	IndexedStructure             Typed TypedMap<UInt8, Dynamic>, sparse
@@ -205,6 +206,12 @@ func (c *Composer) tdu(value any, depth int) *ctdu {
 			panic(composeError{err})
 		}
 		return c.make(IDTyped, v.Bytes(), v.Type())
+	case *TensorHead:
+		if v == nil {
+			return fixed(IDNull, nil)
+		}
+		// The descriptor of the tensor and no elements.
+		return c.make(IDTyped, nil, v.Type())
 	case Tru:
 		return c.make(IDTru, c.truBytes(v), nil)
 	case *TypeDefInfo:

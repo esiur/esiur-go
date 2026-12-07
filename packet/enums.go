@@ -20,6 +20,10 @@ const (
 	Subscribe            uint8 = 0x02
 	Unsubscribe          uint8 = 0x03
 	QueryResourceJournal uint8 = 0x04
+	// SetPropertyRegion writes a part of a tensor property.
+	SetPropertyRegion uint8 = 0x05
+	// GetPropertyRegion reads a part of a tensor property.
+	GetPropertyRegion uint8 = 0x06
 	// Inquire
 	TypeDefIDsByNames   uint8 = 0x08 // request: list of names, reply: list of ids
 	TypeDefByID         uint8 = 0x09

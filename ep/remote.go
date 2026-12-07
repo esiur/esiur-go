@@ -38,7 +38,7 @@ type RemoteResource struct {
 	dates             map[int]time.Time
 	propertyCursors   map[int]resource.Cursor
 	eventCursors      map[int]resource.Cursor
-	propertyListeners map[int][]*func(any)
+	propertyListeners map[int][]*func(PropertyChange)
 	eventListeners    map[int][]*func(any)
 	subscribed        map[int]bool
 	subscriptionLocks map[int]*sync.Mutex
@@ -46,6 +46,14 @@ type RemoteResource struct {
 	// arrives, each with the newest revision that was discarded for it.
 	unsynchronized  map[int]uint64
 	resynchronizing bool
+
+	// The tensor state of the proxy (see remote_tensors.go). heads holds the properties whose
+	// tensor the node holds and this proxy does not, or not yet; loads the tensors that are
+	// being filled; keepLoaded the properties LoadTensor was called for.
+	heads       map[int]*data.TensorHead
+	loads       map[int]*tensorLoad
+	loadWaiters map[int][]*loadWaiter
+	keepLoaded  map[int]bool
 }
 
 func newRemoteResource(c *Connection, id uint32, td *resource.TypeDef, typeID uint64, cursor resource.Cursor, link string, hops int) *RemoteResource {
@@ -53,8 +61,10 @@ func newRemoteResource(c *Connection, id uint32, td *resource.TypeDef, typeID ui
 		conn: c, instanceID: id, typeDef: td, typeID: typeID, cursor: cursor, link: link, hops: hops,
 		values: map[int]any{}, ages: map[int]uint64{}, dates: map[int]time.Time{},
 		propertyCursors: map[int]resource.Cursor{}, eventCursors: map[int]resource.Cursor{},
-		propertyListeners: map[int][]*func(any){}, eventListeners: map[int][]*func(any){},
+		propertyListeners: map[int][]*func(PropertyChange){}, eventListeners: map[int][]*func(any){},
 		subscribed: map[int]bool{}, subscriptionLocks: map[int]*sync.Mutex{}, unsynchronized: map[int]uint64{},
+		heads: map[int]*data.TensorHead{}, loads: map[int]*tensorLoad{},
+		loadWaiters: map[int][]*loadWaiter{}, keepLoaded: map[int]bool{},
 	}
 }
 
@@ -88,6 +98,10 @@ func (r *RemoteResource) property(name string) (*data.PropertyDefInfo, error) {
 // property takes a new tensor object over the same elements,
 // so the elements of a tensor read here can change while they are looked at. Read them inside
 // View, or Copy the tensor, where that matters.
+//
+// A tensor the node sent without its elements, because it does not fit the limits of this
+// connection, reads as nil: TensorHead gives its element type and shape, GetRegion reads a part
+// of it and LoadTensor fetches the whole.
 func (r *RemoteResource) Get(name string) (any, error) {
 	p, err := r.property(name)
 	if err != nil {
@@ -187,7 +201,11 @@ func (r *RemoteResource) Set(ctx context.Context, name string, value any) error 
 		return err
 	}
 	r.mu.Lock()
-	r.values[p.Index] = value
+	// A tensor this proxy holds only the head of stays one: its state comes with the
+	// notification of the change.
+	if _, unloaded := r.heads[p.Index]; !unloaded {
+		r.values[p.Index] = value
+	}
 	r.mu.Unlock()
 	return nil
 }
@@ -197,7 +215,7 @@ func (r *RemoteResource) Detach(ctx context.Context) error {
 	return r.conn.Detach(ctx, r.instanceID)
 }
 
-func removeListener(list *[]*func(any), p *func(any)) {
+func removeListener[T any](list *[]*func(T), p *func(T)) {
 	for i, l := range *list {
 		if l == p {
 			*list = append((*list)[:i], (*list)[i+1:]...)
@@ -207,8 +225,34 @@ func removeListener(list *[]*func(any), p *func(any)) {
 }
 
 // OnProperty calls listener(value) whenever the peer changes a property; the returned function
-// removes it.
+// removes it. The value of a tensor this proxy does not hold the elements of is nil;
+// OnPropertyChange says what changed.
 func (r *RemoteResource) OnProperty(name string, listener func(any)) (func(), error) {
+	return r.OnPropertyChange(name, func(change PropertyChange) { listener(change.Value) })
+}
+
+// PropertyChange is one change of a property of a remote resource, as its listeners are told.
+type PropertyChange struct {
+	// Value is what the property reads as after the change: nil for a tensor this proxy holds
+	// only the head of.
+	Value any
+	// Age is the revision of the change.
+	Age uint64
+	// Region is the part that changed, when the peer changed a part of a tensor and sent its
+	// elements.
+	Region *data.TensorRegion
+	// RegionOffset is where the part that changed starts, for every region update: one that
+	// came with its elements (Region) and one that came without them (Head).
+	RegionOffset []int
+	// Head is set when the peer sent no elements. With RegionOffset it is the size of the region
+	// that changed; without, it is the head of the property's new tensor.
+	Head *data.TensorHead
+}
+
+// OnPropertyChange calls listener whenever the peer changes a property, with what changed; the
+// returned function removes it. It is how a consumer follows a tensor it does not load: it reads
+// the regions it shows with GetRegion.
+func (r *RemoteResource) OnPropertyChange(name string, listener func(PropertyChange)) (func(), error) {
 	p, err := r.property(name)
 	if err != nil {
 		return nil, err
@@ -303,10 +347,15 @@ func (r *RemoteResource) reconcile(ctx context.Context, index int) error {
 
 // ---- fed by the connection ----------------------------------------------------------------
 
-// setSnapshot seeds a value from an attach reply: it is state, not a change.
+// setSnapshot seeds a value from an attach reply: it is state, not a change. A tensor the node
+// sent without its elements reads as nil until it is loaded.
 func (r *RemoteResource) setSnapshot(index int, age uint64, date time.Time, value any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if head, isHead := value.(*data.TensorHead); isHead {
+		r.heads[index] = head
+		value = nil
+	}
 	r.values[index] = value
 	r.ages[index] = age
 	r.dates[index] = date
@@ -339,14 +388,28 @@ func (r *RemoteResource) updateProperty(index int, value any, cursor resource.Cu
 	// The node validates before it sends, so this is a peer that broke its own declaration.
 	// The update is dropped, the copy keeps its last valid value and age, and the node is
 	// asked for the whole state.
-	if data.DescribeTensorMismatch(declared.ValueType, value) != "" {
+	if describeStateMismatch(declared.ValueType, value) != "" {
 		r.requestResynchronizationLocked(index, cursor.Revision)
 		r.mu.Unlock()
 		return
 	}
 	// A whole value is something later regions can build on again.
 	delete(r.unsynchronized, index)
-	r.applyPropertyLocked(index, value, cursor, date)
+	// A head ends a load in flight and starts a new one when the tensor is wanted.
+	visible, head, started := r.takeStateLocked(index, value)
+	r.applyPropertyLocked(index, PropertyChange{Value: visible, Head: head}, cursor, date)
+	if started != nil {
+		r.pump(started)
+	}
+}
+
+// describeStateMismatch says why a declared type does not accept the state of a property: a
+// value, or the head of a tensor.
+func describeStateMismatch(declared data.Tru, value any) string {
+	if head, isHead := value.(*data.TensorHead); isHead {
+		return data.DescribeHeadMismatch(declared, head)
+	}
+	return data.DescribeTensorMismatch(declared, value)
 }
 
 // regionOffset reads the offset of a region update: a list of non-negative integers.
@@ -376,6 +439,12 @@ func regionOffset(value any) ([]int, bool) {
 // tensor this proxy holds, which is then replaced by a new object over the same elements. An
 // update that does not fit the copy is never guessed at: it is discarded and the whole state
 // fetched.
+//
+// The property is in one of three states: loaded, where the tensor is the property's value;
+// loading, where a buffer is being filled; and unloaded, where only the head is held. The check
+// of the age the update builds on compares ages and not elements, so it is the same in all
+// three. The value is the elements of the region, or a head when the region was too large to
+// send: its shape, and no elements.
 func (r *RemoteResource) updatePropertyRegion(index int, baseAge, offset, value any, cursor resource.Cursor, date time.Time) {
 	r.mu.Lock()
 	previous, had := r.propertyCursors[index]
@@ -389,42 +458,97 @@ func (r *RemoteResource) updatePropertyRegion(index int, baseAge, offset, value 
 		r.mu.Unlock()
 		return
 	}
-	current := data.AsTensor(r.values[index])
+	head, load := r.heads[index], r.loads[index]
+	var current data.AnyTensor
+	if load != nil {
+		current = load.buffer
+	} else if head == nil {
+		current = data.AsTensor(r.values[index])
+	}
 	elements := data.AsTensor(value)
+	regionHead, _ := value.(*data.TensorHead)
 	start, hasStart := regionOffset(offset)
 	base, baseErr := asInt(baseAge)
-	region := data.TensorRegion{Offset: start, Value: elements}
+
+	// What the region is a part of, and what it is.
+	var whole, part data.TensorType
+	known := true
+	switch {
+	case current != nil:
+		whole = current.Type()
+	case head != nil:
+		whole = head.Type()
+	default:
+		known = false
+	}
+	switch {
+	case elements != nil:
+		part = elements.Type()
+	case regionHead != nil:
+		part = regionHead.Type()
+	default:
+		known = false
+	}
 	if r.cursor.Generation != cursor.Generation || // the update belongs to another generation
 		baseErr != nil || r.ages[index] != uint64(base) || // this copy is at another age than the update builds on
-		current == nil || elements == nil || !hasStart || !region.FitsInto(current) {
+		!known || !hasStart || part.Element != whole.Element || !data.RegionFits(whole.Sizes, start, part.Sizes) {
 		r.requestResynchronizationLocked(index, cursor.Revision)
 		r.mu.Unlock()
 		return
 	}
-	if err := current.AssignRegion(region); err != nil {
-		r.requestResynchronizationLocked(index, cursor.Revision)
-		r.mu.Unlock()
-		return
+	change := PropertyChange{RegionOffset: start, Head: regionHead}
+	var fetch *tensorLoad
+	switch {
+	case current != nil && elements != nil:
+		region := data.TensorRegion{Offset: start, Value: elements}
+		if err := current.AssignRegion(region); err != nil {
+			r.requestResynchronizationLocked(index, cursor.Revision)
+			r.mu.Unlock()
+			return
+		}
+		change.Region = &region
+	case current != nil:
+		// The elements are fetched in chunks into the tensor held. Until they arrive the copy is
+		// behind in that box.
+		if load == nil {
+			load = &tensorLoad{index: index, buffer: current}
+			r.loads[index] = load
+		}
+		load.pending = append(load.pending, data.PlanBoxChunks(start, regionHead.Shape, whole.ElementSize(), r.conn.chunkBytes())...)
+		load.totalBytes += regionHead.ByteLength()
+		fetch = load
+	case elements != nil:
+		// Unloaded: the age advances and the elements are dropped. A consumer is given them.
+		change.Region = &data.TensorRegion{Offset: start, Value: elements}
 	}
-	r.applyPropertyLocked(index, current.SameBuffer(), cursor, date)
+	change.Value = r.values[index]
+	if current != nil && load == nil {
+		// A new object over the same elements, so that code comparing references sees a change.
+		change.Value = current.SameBuffer()
+	}
+	r.applyPropertyLocked(index, change, cursor, date)
+	if fetch != nil {
+		r.pump(fetch)
+	}
 }
 
 // applyPropertyLocked records a property's new value and tells the listeners. It is called with
 // r.mu held and releases it.
-func (r *RemoteResource) applyPropertyLocked(index int, value any, cursor resource.Cursor, date time.Time) {
+func (r *RemoteResource) applyPropertyLocked(index int, change PropertyChange, cursor resource.Cursor, date time.Time) {
 	r.propertyCursors[index] = cursor
 	r.observeLocked(cursor)
-	r.values[index] = value
+	r.values[index] = change.Value
 	r.ages[index] = cursor.Revision
+	change.Age = cursor.Revision
 	if date.IsZero() {
 		date = time.Now().UTC()
 	}
 	r.dates[index] = date
-	listeners := append([]*func(any){}, r.propertyListeners[index]...)
+	listeners := append([]*func(PropertyChange){}, r.propertyListeners[index]...)
 	r.mu.Unlock()
 	for _, l := range listeners {
 		f := *l
-		r.conn.callbacks.post(func() { f(value) })
+		r.conn.callbacks.post(func() { f(change) })
 	}
 }
 
@@ -456,6 +580,7 @@ func (r *RemoteResource) mergeResynchronization(state []snapshotEntry, cursor re
 		r.eventCursors = map[int]resource.Cursor{}
 	}
 	again := false
+	var started []*tensorLoad
 	for _, entry := range state {
 		declared := r.typeDef.PropertyAt(entry.index)
 		if declared == nil {
@@ -469,7 +594,7 @@ func (r *RemoteResource) mergeResynchronization(state []snapshotEntry, cursor re
 		}
 		delete(r.unsynchronized, entry.index)
 		// Not applied, and not asked for again: the node would send the same value.
-		if data.DescribeTensorMismatch(declared.ValueType, entry.value) != "" {
+		if describeStateMismatch(declared.ValueType, entry.value) != "" {
 			continue
 		}
 		// A marked property takes the snapshot even at the revision already recorded: the
@@ -479,7 +604,12 @@ func (r *RemoteResource) mergeResynchronization(state []snapshotEntry, cursor re
 		if !marked && sameGeneration && isStale(previous, had, propertyCursor) {
 			continue
 		}
-		r.applyPropertyLocked(entry.index, entry.value, propertyCursor, entry.date)
+		// A head ends a load in flight and starts a new one when the tensor is wanted.
+		visible, head, load := r.takeStateLocked(entry.index, entry.value)
+		if load != nil {
+			started = append(started, load)
+		}
+		r.applyPropertyLocked(entry.index, PropertyChange{Value: visible, Head: head}, propertyCursor, entry.date)
 		r.mu.Lock()
 	}
 	r.resynchronizing = false
@@ -493,6 +623,9 @@ func (r *RemoteResource) mergeResynchronization(state []snapshotEntry, cursor re
 		}
 	}
 	r.mu.Unlock()
+	for _, load := range started {
+		r.pump(load)
+	}
 	for index := range subscribed {
 		go func(index int) {
 			if err := r.reconcile(context.Background(), index); err != nil {
@@ -645,6 +778,15 @@ func (c *Connection) attach(ctx context.Context, id uint32) (*RemoteResource, er
 	c.mu.Lock()
 	c.attached[id] = r
 	c.mu.Unlock()
+	// Tensors within the connection's bound are loaded before the attach completes, so code
+	// that reads the property finds the tensor.
+	if err := r.loadWanted(ctx); err != nil {
+		c.mu.Lock()
+		delete(c.attached, id)
+		c.mu.Unlock()
+		go func() { _, _ = c.Request(context.Background(), packet.DetachResource, int64(id)) }()
+		return nil, err
+	}
 	return r, nil
 }
 
@@ -664,7 +806,13 @@ func (c *Connection) readSnapshot(ctx context.Context, r *RemoteResource, raw []
 	for _, p := range r.typeDef.Properties {
 		var parts [3]any
 		for k := range parts {
-			v, used, err := parser.ParseAt(raw, offset)
+			// The value of a property is one of the positions where a tensor may arrive
+			// without its elements.
+			parse := parser.ParseAt
+			if k == 2 {
+				parse = parser.ParseStateAt
+			}
+			v, used, err := parse(raw, offset)
 			if err != nil {
 				return nil, decodeFailure(err)
 			}
@@ -929,34 +1077,15 @@ func (c *Connection) resolveResource(ctx context.Context, id uint32) (*RemoteRes
 // resources are attached first, and nothing overtakes a notification still waiting for that,
 // so listeners see changes in the order the peer made them.
 func (c *Connection) resourceNotification(action uint8, tdu *data.ParsedTdu) error {
-	values, err := c.Decode(tdu)
+	values, err := c.decodeNotification(action, tdu)
 	if err != nil {
 		return err
 	}
-	c.mu.Lock()
-	previous := c.notifyTail
-	idle := previous == nil
-	if !idle {
-		select {
-		case <-previous:
-			idle = true
-		default:
-		}
-	}
-	if idle && !hasRemoteReference(values) {
-		c.notifyTail = nil
-		c.mu.Unlock()
-		c.applyNotification(action, values)
+	if !hasRemoteReference(values) {
+		c.inOrder(false, func() { c.applyNotification(action, values) })
 		return nil
 	}
-	done := make(chan struct{})
-	c.notifyTail = done
-	c.mu.Unlock()
-	go func() {
-		defer close(done)
-		if previous != nil {
-			<-previous
-		}
+	c.inOrder(true, func() {
 		resolved, err := c.resolveValue(context.Background(), values)
 		if err != nil {
 			log.Printf("esiur: closing a connection after a failed notification: %v", err)
@@ -964,8 +1093,24 @@ func (c *Connection) resourceNotification(action uint8, tdu *data.ParsedTdu) err
 			return
 		}
 		c.applyNotification(action, resolved)
-	}()
+	})
 	return nil
+}
+
+// decodeNotification decodes the values of a resource notification. The value of a
+// PropertyModified and of a PropertyRegionModified is the state of a property, where a tensor
+// may arrive without its elements; a head anywhere else stays a parse error.
+func (c *Connection) decodeNotification(action uint8, tdu *data.ParsedTdu) (any, error) {
+	if tdu == nil {
+		return nil, nil
+	}
+	switch action {
+	case packet.PropertyModified:
+		return c.Parser().DecodeListWithState(tdu, 5)
+	case packet.PropertyRegionModified:
+		return c.Parser().DecodeListWithState(tdu, 7)
+	}
+	return c.Decode(tdu)
 }
 
 func (c *Connection) applyNotification(action uint8, value any) {

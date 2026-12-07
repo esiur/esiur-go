@@ -1,0 +1,313 @@
+package data
+
+import (
+	"errors"
+	"fmt"
+	"math"
+)
+
+// TensorHead is a tensor without its elements: the element type and the shape. A node sends it
+// in place of a tensor that does not fit the limits of its peer, and the peer reads the elements
+// it wants with GetPropertyRegion. On the wire it is a tensor whose content is empty although
+// its shape is not, and it is valid only as the state of a property: a property value of an
+// attach reply and the value of a PropertyModified or a PropertyRegionModified. Anywhere else
+// the same bytes are the parse error of a tensor whose content disagrees with its shape.
+type TensorHead struct {
+	// Element is the element type of the tensor.
+	Element TruIdentifier
+	// Shape is the size of each dimension.
+	Shape []int
+}
+
+// NewTensorHead builds the head of a tensor of element with the given shape. A tensor without
+// elements has no head.
+func NewTensorHead(element TruIdentifier, shape ...int) (*TensorHead, error) {
+	if TensorElementSize(element) == 0 {
+		return nil, fmt.Errorf("%s is not a tensor element type.", element)
+	}
+	if len(shape) > MaximumTensorRank {
+		return nil, fmt.Errorf("A tensor has at most %d dimensions.", MaximumTensorRank)
+	}
+	length := int64(1)
+	for _, size := range shape {
+		if size < 0 {
+			return nil, errors.New("A size cannot be negative.")
+		}
+		if size != 0 && length > math.MaxInt64/int64(size) {
+			return nil, errTensorHeadTooLarge
+		}
+		length *= int64(size)
+	}
+	// The byte length has to be a number too.
+	if length > math.MaxInt64/int64(TensorElementSize(element)) {
+		return nil, errTensorHeadTooLarge
+	}
+	if length == 0 {
+		return nil, errors.New("A tensor without elements has no head.")
+	}
+	return &TensorHead{Element: element, Shape: append([]int{}, shape...)}, nil
+}
+
+var errTensorHeadTooLarge = errors.New("The tensor is larger than this library can address.")
+
+// HeadOf is the head of a tensor; nil for no tensor and for a tensor without elements, which
+// has no head.
+func HeadOf(t AnyTensor) *TensorHead {
+	if t == nil || t.isNil() {
+		return nil
+	}
+	descriptor := t.Type()
+	head, err := NewTensorHead(descriptor.Element, descriptor.Sizes...)
+	if err != nil {
+		return nil
+	}
+	return head
+}
+
+// Rank is the number of dimensions.
+func (h *TensorHead) Rank() int { return len(h.Shape) }
+
+// Len is the number of elements.
+func (h *TensorHead) Len() int64 {
+	length := int64(1)
+	for _, size := range h.Shape {
+		length *= int64(size)
+	}
+	return length
+}
+
+// ByteLength is the number of bytes of the elements.
+func (h *TensorHead) ByteLength() int64 { return h.Len() * int64(TensorElementSize(h.Element)) }
+
+// Type is the descriptor of the tensor: its element type and its shape, every size fixed.
+func (h *TensorHead) Type() TensorType { return TensorType{Element: h.Element, Sizes: h.Shape} }
+
+// String is the descriptor as every Esiur library writes it: Tensor<Float32>[2,3].
+func (h *TensorHead) String() string { return h.Type().String() }
+
+// ReadTensorHead reads a head from a parsed TDU: a tensor with every size fixed and at least one
+// element, and no content. It reports false for every other TDU. The caller decides whether the
+// position allows a head.
+func ReadTensorHead(tdu *ParsedTdu) (*TensorHead, bool, error) {
+	if tdu == nil || tdu.PayloadLength != 0 || tdu.Identifier != IDTyped {
+		return nil, false, nil
+	}
+	descriptor, ok := tdu.Metadata.(TensorType)
+	if !ok || !descriptor.IsFixed() {
+		return nil, false, nil
+	}
+	for _, size := range descriptor.Sizes {
+		if size == 0 {
+			return nil, false, nil // a tensor without elements, which is its own value
+		}
+	}
+	head, err := NewTensorHead(descriptor.Element, descriptor.Sizes...)
+	if err != nil {
+		return nil, false, limitErr("%s is larger than this library can address.", descriptor)
+	}
+	return head, true, nil
+}
+
+// DescribeHeadMismatch says why a declared type does not accept the tensor a head stands for, as
+// DescribeTensorMismatch does for a tensor. It is empty when the head is accepted and when the
+// declaration is not a tensor.
+func DescribeHeadMismatch(declared Tru, head *TensorHead) string {
+	d, ok := declared.(TensorType)
+	if !ok || head == nil || d.Accepts(head.Type()) {
+		return ""
+	}
+	d.IsNullable = false
+	return "is declared " + d.String() + " and cannot hold " + head.String() + "."
+}
+
+// TensorByteLength is the number of bytes of the elements of a tensor; 0 for no tensor.
+func TensorByteLength(t AnyTensor) int64 {
+	if t == nil || t.isNil() {
+		return 0
+	}
+	return int64(t.Len()) * int64(TensorElementSize(t.Type().Element))
+}
+
+// NewZeroTensor is a tensor of element and shape whose elements are all zero: the *Tensor[E] of
+// the element type.
+func NewZeroTensor(element TruIdentifier, shape []int) (AnyTensor, error) {
+	descriptor, err := NewTensorType(TruPrimitive{Kind: element}, shape...)
+	if err != nil {
+		return nil, err
+	}
+	bytes, ok := descriptor.ContentLength()
+	if !ok {
+		return nil, fmt.Errorf("A tensor of shape %s is too large.", extents(shape))
+	}
+	count := bytes / descriptor.ElementSize()
+	sizes := append([]int{}, shape...)
+	switch element {
+	case TruBool:
+		return &Tensor[bool]{sizes, make([]bool, count)}, nil
+	case TruUInt8:
+		return &Tensor[uint8]{sizes, make([]uint8, count)}, nil
+	case TruInt8:
+		return &Tensor[int8]{sizes, make([]int8, count)}, nil
+	case TruUInt16:
+		return &Tensor[uint16]{sizes, make([]uint16, count)}, nil
+	case TruInt16:
+		return &Tensor[int16]{sizes, make([]int16, count)}, nil
+	case TruFloat16:
+		return &Tensor[Float16]{sizes, make([]Float16, count)}, nil
+	case TruUInt32:
+		return &Tensor[uint32]{sizes, make([]uint32, count)}, nil
+	case TruInt32:
+		return &Tensor[int32]{sizes, make([]int32, count)}, nil
+	case TruUInt64:
+		return &Tensor[uint64]{sizes, make([]uint64, count)}, nil
+	case TruInt64:
+		return &Tensor[int64]{sizes, make([]int64, count)}, nil
+	case TruFloat32:
+		return &Tensor[float32]{sizes, make([]float32, count)}, nil
+	}
+	return &Tensor[float64]{sizes, make([]float64, count)}, nil
+}
+
+// ---- reading a head where one is valid --------------------------------------------------------
+
+// ParseStateAt decodes the value at offset in a position where a tensor head is valid, the state
+// of a property: a head is returned as a *TensorHead and everything else as ParseAt returns it.
+func (p *Parser) ParseStateAt(data []byte, offset int) (any, int, error) {
+	tdu, err := ParseTdu(data, offset, len(data), p.Limits)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !tdu.Valid() {
+		return nil, 0, parseErr("Incomplete value.")
+	}
+	v, err := p.decodeState(&tdu, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	return v, tdu.TotalLength, nil
+}
+
+func (p *Parser) decodeState(tdu *ParsedTdu, depth int) (any, error) {
+	head, isHead, err := ReadTensorHead(tdu)
+	if err != nil {
+		return nil, err
+	}
+	if isHead {
+		return head, nil
+	}
+	return p.decode(tdu, depth)
+}
+
+// DecodeListWithState decodes the values of a notification: a list whose item stateAt is the
+// state of a property, the one position in it where a tensor head is valid. A TDU that is not
+// a list is decoded as Decode does, and so is every other item.
+func (p *Parser) DecodeListWithState(tdu *ParsedTdu, stateAt int) (any, error) {
+	if tdu.Class != TduDynamic || tdu.Identifier != IDList {
+		return p.Decode(tdu)
+	}
+	items := []any{}
+	offset, ends := tdu.PayloadOffset, tdu.PayloadOffset+tdu.PayloadLength
+	var previous *ParsedTdu
+	for offset < ends {
+		current, err := p.child(tdu.Data, offset, ends)
+		if err != nil {
+			return nil, err
+		}
+		if current.Identifier == IDTypeContinuation && previous != nil {
+			inherit(current, previous)
+		}
+		var v any
+		if len(items) == stateAt {
+			v, err = p.decodeState(current, 1)
+		} else {
+			v, err = p.decode(current, 1)
+		}
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, v)
+		if err := ensureCollectionCount(len(items), p.Limits.MaximumCollectionItems); err != nil {
+			return nil, err
+		}
+		offset += current.TotalLength
+		previous = current
+	}
+	return items, nil
+}
+
+// ---- chunks -----------------------------------------------------------------------------------
+
+// TensorBox is a rectangular part of a tensor without its elements: where it starts and its
+// extent, one entry per dimension.
+type TensorBox struct {
+	Offset []int
+	Size   []int
+}
+
+// PlanTensorChunks cuts a whole tensor of shape into the chunks a proxy asks for while it loads
+// the tensor, in row-major order, each of at most maximumBytes (and of one element when an
+// element is larger). Every Esiur library produces the same chunks for the same shape.
+func PlanTensorChunks(shape []int, elementSize int, maximumBytes int64) []TensorBox {
+	return PlanBoxChunks(make([]int, len(shape)), shape, elementSize, maximumBytes)
+}
+
+// PlanBoxChunks cuts the box of size at offset into chunks, as PlanTensorChunks does for a whole
+// tensor. The box is cut along its first dimension into slabs of whole rows; a single row that
+// is still too large is cut along the next dimension, and so on.
+func PlanBoxChunks(offset, size []int, elementSize int, maximumBytes int64) []TensorBox {
+	chunks := []TensorBox{}
+	if len(offset) != len(size) || elementSize <= 0 {
+		return chunks
+	}
+	for _, extent := range size {
+		if extent <= 0 {
+			return chunks
+		}
+	}
+	maximumElements := maximumBytes / int64(elementSize)
+	if maximumElements < 1 {
+		maximumElements = 1
+	}
+	splitBox(append([]int{}, offset...), append([]int{}, size...), 0, maximumElements, &chunks)
+	return chunks
+}
+
+func splitBox(offset, size []int, dimension int, maximumElements int64, chunks *[]TensorBox) {
+	add := func() {
+		*chunks = append(*chunks, TensorBox{append([]int{}, offset...), append([]int{}, size...)})
+	}
+	elements := int64(1)
+	for _, extent := range size {
+		elements *= int64(extent)
+	}
+	if elements <= maximumElements || dimension == len(size) {
+		add()
+		return
+	}
+	row := int64(1)
+	for _, extent := range size[dimension+1:] {
+		row *= int64(extent)
+	}
+	start, extentHere := offset[dimension], size[dimension]
+	if row <= maximumElements {
+		rows := extentHere
+		if maximumElements/row < int64(extentHere) {
+			rows = int(maximumElements / row)
+		}
+		for done := 0; done < extentHere; done += rows {
+			offset[dimension] = start + done
+			size[dimension] = rows
+			if extentHere-done < rows {
+				size[dimension] = extentHere - done
+			}
+			add()
+		}
+	} else {
+		size[dimension] = 1
+		for k := 0; k < extentHere; k++ {
+			offset[dimension] = start + k
+			splitBox(offset, size, dimension+1, maximumElements, chunks)
+		}
+	}
+	offset[dimension], size[dimension] = start, extentHere
+}

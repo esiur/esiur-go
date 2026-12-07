@@ -41,6 +41,9 @@ type pending struct {
 	onPropagated func(any)
 	onChunk      func(any)
 	resolve      bool
+	// ordered, when set, takes the final answer in place of done. It is called in the order of
+	// arrival with the property notifications of the connection (see Connection.inOrder).
+	ordered func(value any, err error)
 }
 
 // RequestHandler answers an inbound request this node does not answer itself. The reply is sent
@@ -93,6 +96,10 @@ type Connection struct {
 	remoteIdentity  string
 	sessionKey      []byte
 	isClosed        bool
+	// How tensors the peer sent without their elements are loaded (see Config).
+	maximumTensorSize int64
+	tensorChunkSize   int
+	tensorFetchWindow int
 
 	closed    chan struct{}
 	callbacks *executor
@@ -158,6 +165,8 @@ func NewConnection(cfg Config) *Connection {
 		localIdentity: cfg.Identity, responderIdentity: cfg.ResponderIdentity,
 		encProviders: map[string]security.EncryptionProvider{},
 		authTimeout:  timeout, domain: cfg.Domain,
+		maximumTensorSize: cfg.MaximumTensorSize, tensorChunkSize: cfg.TensorChunkSize,
+		tensorFetchWindow: cfg.TensorFetchWindow,
 	}
 	for _, p := range cfg.EncryptionProviders {
 		c.encProviders[p.Name()] = p
@@ -433,7 +442,11 @@ func (c *Connection) NetworkClose(s Socket) {
 	}
 	closedErr := core.ManagementError(core.HostNotReachable, "Connection closed.")
 	for _, p := range pendings {
-		p.done <- reply{err: closedErr}
+		if p.ordered != nil {
+			p.ordered(nil, closedErr)
+		} else {
+			p.done <- reply{err: closedErr}
+		}
 	}
 	if wasAuthenticated {
 		if obs, ok := c.authProvider.(security.SessionObserver); ok {
@@ -669,21 +682,36 @@ func (c *Connection) Request(ctx context.Context, action uint8, args ...any) (an
 
 // RequestWith is Request with options.
 func (c *Connection) RequestWith(ctx context.Context, action uint8, opts RequestOptions, args ...any) (any, error) {
-	if !c.IsConnected() {
-		return nil, core.ManagementError(core.HostNotReachable, "Connection is not available.")
-	}
 	p := &pending{
 		done: make(chan reply, 1), onProgress: opts.OnProgress, onWarning: opts.OnWarning,
 		onPropagated: opts.OnPropagated, onChunk: opts.OnChunk, resolve: !opts.KeepReferences,
 	}
+	id, err := c.start(action, p, args)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case r := <-p.done:
+		return r.value, r.err
+	case <-ctx.Done():
+		c.forget(id)
+		return nil, ctx.Err()
+	}
+}
+
+// start sends a request whose answer p takes.
+func (c *Connection) start(action uint8, p *pending, args []any) (uint32, error) {
+	if !c.IsConnected() {
+		return 0, core.ManagementError(core.HostNotReachable, "Connection is not available.")
+	}
 	tdu, err := c.composeArgs(args)
 	if err != nil {
-		return nil, core.FromError(err)
+		return 0, core.FromError(err)
 	}
 	c.mu.Lock()
 	if c.isClosed {
 		c.mu.Unlock()
-		return nil, core.ManagementError(core.HostNotReachable, "Connection closed.")
+		return 0, core.ManagementError(core.HostNotReachable, "Connection closed.")
 	}
 	id := c.nextCallbackIDLocked()
 	c.requests[id] = p
@@ -694,15 +722,54 @@ func (c *Connection) RequestWith(ctx context.Context, action uint8, opts Request
 	}
 	if err != nil {
 		c.forget(id)
-		return nil, core.FromError(err)
+		return 0, core.FromError(err)
 	}
-	select {
-	case r := <-p.done:
-		return r.value, r.err
-	case <-ctx.Done():
-		c.forget(id)
-		return nil, ctx.Err()
+	return id, nil
+}
+
+// requestOrdered sends a request and returns at once. Its answer is handed to completed in the
+// order of arrival with the property notifications of this connection: after every
+// notification that precedes the reply on the wire has been applied, and before any later one
+// is. completed runs on the goroutine that reads the connection and must not wait on the peer.
+// An error means the request was not sent and completed will not be called.
+func (c *Connection) requestOrdered(action uint8, completed func(value any, err error), args ...any) error {
+	_, err := c.start(action, &pending{ordered: completed}, args)
+	return err
+}
+
+// inOrder runs apply after everything that arrived on this connection before it has been
+// applied. It is called by the one goroutine that reads the connection (NetworkReceive holds
+// inMu for a whole packet), for a resource notification and for the answer to an ordered
+// request, so the two are applied in the order they arrived. That goroutine applies them itself;
+// only while a notification waits for a resource its value refers to (wait) do the ones behind
+// it queue up, each behind the one before.
+func (c *Connection) inOrder(wait bool, apply func()) {
+	c.mu.Lock()
+	previous := c.notifyTail
+	idle := previous == nil
+	if !idle {
+		select {
+		case <-previous:
+			idle = true
+		default:
+		}
 	}
+	if idle && !wait {
+		c.notifyTail = nil
+		c.mu.Unlock()
+		apply()
+		return
+	}
+	done := make(chan struct{})
+	c.notifyTail = done
+	c.mu.Unlock()
+	go func() {
+		defer close(done)
+		if previous != nil {
+			<-previous
+		}
+		apply()
+	}()
 }
 
 func (c *Connection) forget(id uint32) {
@@ -802,8 +869,25 @@ func (c *Connection) processRequest(action uint8, callbackID uint32, tdu *data.P
 		}()
 		return
 	}
-	// esiur-ts leaves a request nobody handles unanswered, so the peer waits forever.
+	// A request nobody handles is answered, so that the peer does not wait forever: one of the
+	// protocol that this library does not implement yet with NotImplemented, and a code this
+	// library does not know, such as a later addition to the protocol, with NotSupported.
+	if !knownRequest(action) {
+		_ = c.SendError(core.Management, callbackID, core.NotSupported, fmt.Sprintf("Request 0x%02X is not supported.", action))
+		return
+	}
 	_ = c.SendError(core.Management, callbackID, core.NotImplemented, "This node does not handle that request.")
+}
+
+// knownRequest reports a request code of protocol version 2.
+func knownRequest(action uint8) bool {
+	switch {
+	case action <= packet.GetPropertyRegion,
+		action >= packet.TypeDefIDsByNames && action <= packet.MoveResource,
+		action >= packet.KeepAlive && action <= packet.ResumeExecution:
+		return true
+	}
+	return false
 }
 
 func (c *Connection) dispatchReply(action uint8, callbackID uint32, tdu *data.ParsedTdu) {
@@ -818,6 +902,24 @@ func (c *Connection) dispatchReply(action uint8, callbackID uint32, tdu *data.Pa
 		return // abandoned, or already answered
 	}
 	value, err := c.Decode(tdu)
+	if p.ordered != nil {
+		if !final {
+			return // an ordered request has one answer
+		}
+		switch {
+		case err != nil:
+			value, err = nil, decodeFailure(err)
+		case action != packet.ReplyCompleted:
+			kind := core.Management
+			if action == packet.ReplyExecutionError {
+				kind = core.Exception
+			}
+			code, message := errorFields(value)
+			value, err = nil, &core.Error{Type: kind, Code: code, Message: message}
+		}
+		c.inOrder(false, func() { p.ordered(value, err) })
+		return
+	}
 	if err != nil {
 		if !final {
 			c.forget(callbackID)

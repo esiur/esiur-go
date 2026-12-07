@@ -1,14 +1,17 @@
 // Starts a real esiur-ts EpServer (WebSocket) for the interop tests: it bundles the esiur-ts SOURCE
 // with esbuild, serves two resources (sys/greeter, sys/other) that refer to each other and one with a
 // tensor property (sys/model), prints {"port": ..., "greeterId": ..., "otherId": ...} on one
-// line, and runs until stdin closes.
-// Usage: node tools/ts-test-server.mjs [path-to-esiur-ts]
+// line, and runs until stdin closes. sys/large has a tensor that is larger than the limits the
+// interop tests give a client, and takes region writes.
+// Usage: node tools/ts-test-server.mjs [path-to-esiur-ts] [options-json]
+// options: {inlineTensorLimit} (the EpServer option of that name).
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const root = resolve(process.argv[2] ?? "../esiur-ts").replaceAll("\\", "/");
+const options = JSON.parse(process.argv[3] ?? "{}");
 const { build } = await import(pathToFileURL(resolve(root, "node_modules/esbuild/lib/main.js")).href);
 
 const entry = /* ts */ `
@@ -16,7 +19,7 @@ import { EpServer } from "${root}/src/protocol/EpServer.ts";
 import { Warehouse } from "${root}/src/resource/Warehouse.ts";
 import { MemoryStore } from "${root}/src/stores/MemoryStore.ts";
 import { Resource } from "${root}/src/resource/Resource.ts";
-import { Export, AutoDelivered, event, type EventSource } from "${root}/src/resource/decorators.ts";
+import { Export, AutoDelivered, RegionWritable, event, type EventSource } from "${root}/src/resource/decorators.ts";
 import { t } from "${root}/src/data/descriptors.ts";
 import { Tensor } from "${root}/src/data/Tensor.ts";
 import { Ruling } from "${root}/src/security/permissions/Ruling.ts";
@@ -95,6 +98,35 @@ class Model extends Resource {
   }
 }
 
+// A tensor above the limits of a small client (64 x 256 Float32, 65536 bytes) that takes region
+// writes, and one that does not. Element i of weights starts as i / 4.
+class Large extends Resource {
+  @Export(t.tensor(t.f32, [64, 256])) @RegionWritable() accessor weights = Large.initial();
+  @Export(t.tensor(t.f32, [2, 3])) accessor plain = new Tensor(t.f32, [2, 3], new Float32Array(6));
+
+  static initial(): Tensor {
+    return new Tensor(t.f32, [64, 256], Float32Array.from({ length: 64 * 256 }, (_, i) => i / 4));
+  }
+  @Export(t.void) reset(): void {
+    this.weights = Large.initial();
+  }
+  // The node's own elements of one row, and the revision of the property.
+  @Export(t.tensor(t.f32, [256]), [t.i32]) row(row: number): Tensor {
+    return new Tensor(t.f32, [256], (this.weights.data as Float32Array).slice(row * 256, row * 256 + 256));
+  }
+  @Export(t.i32) age(): number {
+    return Number(this.instance!.getAge(0));
+  }
+  @Export(t.void, [t.i32, t.f32]) fillRow(row: number, value: number): void {
+    (this.weights.data as Float32Array).fill(value, row * 256, row * 256 + 256);
+    this.instance!.modifiedRegion("weights", [row, 0], [1, 256]);
+  }
+  // The resource's say in a region write: a region that starts with -1 is refused.
+  onRegionWriting(_name: string, region: { value: Tensor }): void {
+    if ((region.value.data as Float32Array)[0] === -1) throw new Error("Not today.");
+  }
+}
+
 const warehouse = new Warehouse();
 warehouse.registerManager(new AllowAll() as never, true);
 warehouse.registerAuthenticationProvider(new Accounts());
@@ -103,11 +135,12 @@ await warehouse.put("sys", new MemoryStore());
 const greeter = await warehouse.put("sys/greeter", new Greeter());
 const other = await warehouse.put("sys/other", new Greeter());
 await warehouse.put("sys/model", new Model());
+await warehouse.put("sys/large", new Large());
 await warehouse.open();
 // Two resources that refer to each other.
 greeter.partner = other;
 other.partner = greeter;
-const server = await EpServer.listen({ port: 0, host: "127.0.0.1", warehouse });
+const server = await EpServer.listen({ port: 0, host: "127.0.0.1", warehouse, inlineTensorLimit: ${Number(options.inlineTensorLimit ?? 0)} });
 console.log(JSON.stringify({ port: server.port, greeterId: greeter.instance!.id, otherId: other.instance!.id }));
 
 process.stdin.resume();

@@ -1,6 +1,7 @@
 package resource
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
 	"log"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/esiur/esiur-go/core"
 	"github.com/esiur/esiur-go/data"
 )
 
@@ -45,6 +47,13 @@ type Instance struct {
 	Resource  Resource
 	Store     Store
 	Type      *HostedType
+
+	// journal orders the changes of the resource. A revision is taken, the store written and
+	// the listeners told while it is held, so every listener sees the changes in the order of
+	// their revisions; a region is read and its reader called under it too (ReadRegion), and so
+	// is what Synchronize runs. It is not reentrant: a listener, a RegionWriteHandler or a
+	// function given to Synchronize, UpdateRegion or ReadRegion must not modify this resource.
+	journal sync.Mutex
 
 	mu                sync.Mutex
 	variables         map[string]any
@@ -167,18 +176,29 @@ func (i *Instance) SetValue(index int, value any) error {
 // the tensor here, takes the next revision like any modification, and reaches attached peers
 // as a PropertyRegionModified. A region never changes the shape; Set the property to replace
 // the tensor.
+//
+// Elements that are changed while a peer reads a region of the tensor, or writes one, are
+// changed without the lock those run under. UpdateRegion changes them under it.
 func (i *Instance) ModifiedRegion(name string, offset, size []int) error {
-	index := -1
-	for k, p := range i.Type.Properties {
-		if p.Name == name || p.GoName == name {
-			index = k
-			break
-		}
-	}
+	return i.UpdateRegion(name, offset, size, nil)
+}
+
+// UpdateRegion is ModifiedRegion for a change that is made here: change is called to write the
+// elements of the region into the tensor, and the region is then published, as one unit with
+// respect to the region reads and region writes of peers and to every other modification of
+// the resource. change must not modify the resource in any other way.
+//
+//	err := m.Instance().UpdateRegion("weights", []int{row, 0}, []int{1, columns}, func() {
+//		copy(m.Weights.Get().Data[row*columns:], newRow)
+//	})
+func (i *Instance) UpdateRegion(name string, offset, size []int, change func()) error {
+	index := i.propertyIndex(name)
 	if index < 0 {
 		return fmt.Errorf("%s has no property %q.", i.Type.Name(), name)
 	}
 	property := i.Type.Properties[index]
+	i.journal.Lock()
+	defer i.journal.Unlock()
 	whole := i.ValueOf(index)
 	tensor := data.AsTensor(whole)
 	if tensor == nil {
@@ -187,14 +207,35 @@ func (i *Instance) ModifiedRegion(name string, offset, size []int) error {
 	if !data.RegionFits(tensor.Type().Sizes, offset, size) {
 		return fmt.Errorf("Property `%s` is %s and %s.", property.Name, tensor, data.DescribeMissingRegion(offset, size))
 	}
-	// Copied once, so nothing downstream keeps a reference into the live tensor.
+	if change != nil {
+		change()
+	}
+	// Copied once, inside the lock, so nothing downstream keeps a reference into the live
+	// tensor and two updates of the same elements are applied by a receiver in the order
+	// their contents were read.
 	part, err := tensor.CopyRegion(offset, size)
 	if err != nil {
 		return err
 	}
-	region := &data.TensorRegion{Offset: append([]int{}, offset...), Value: part}
+	i.commitRegion(index, whole, &data.TensorRegion{Offset: append([]int{}, offset...), Value: part})
+	return nil
+}
 
+func (i *Instance) propertyIndex(name string) int {
+	for k, p := range i.Type.Properties {
+		if p.Name == name || p.GoName == name {
+			return k
+		}
+	}
+	return -1
+}
+
+// commitRegion is the tail of a region modification, inside the journal lock: the next
+// revision, the store and the listeners. The region is already separate from the tensor.
+func (i *Instance) commitRegion(index int, whole any, region *data.TensorRegion) uint64 {
 	i.mu.Lock()
+	// The revision this region builds on. A receiver whose copy is at another revision has
+	// missed something and asks for the whole value.
 	base := i.ages[index]
 	cursor := i.nextCursorLocked()
 	now := time.Now().UTC()
@@ -211,7 +252,106 @@ func (i *Instance) ModifiedRegion(name string, offset, size []int) error {
 	for _, l := range listeners {
 		safely(func() { (*l)(change) })
 	}
+	return cursor.Revision
+}
+
+// RegionWriteHandler is implemented by a resource that wants to see a region write of a peer
+// before it is applied. RegionWriting runs inside the lock that orders the changes of the
+// resource, with the tensor as it is before the write. An error refuses the write, and its
+// message is what the peer receives. The region must not be kept, and the method must not
+// modify the resource. The connection the write came through is in ctx (ep.ConnectionFrom).
+type RegionWriteHandler interface {
+	RegionWriting(ctx context.Context, property *HostedProperty, region data.TensorRegion) error
+}
+
+// WriteRegion applies a region write of a peer to property index: the checks, the resource's
+// own say (RegionWriteHandler), the elements and the modification are one unit. With baseAge
+// the write is applied only when the property is still at that revision, and refused with
+// core.RevisionConflict otherwise. It returns the revision the write was given. elements is
+// kept as the region the modification carries.
+func (i *Instance) WriteRegion(ctx context.Context, index int, offset []int, elements data.AnyTensor, baseAge *uint64) (uint64, error) {
+	if index < 0 || index >= len(i.Type.Properties) {
+		return 0, fmt.Errorf("%s has no property %d.", i.Type.Name(), index)
+	}
+	property := &i.Type.Properties[index]
+	i.journal.Lock()
+	defer i.journal.Unlock()
+	if !property.RegionWritable {
+		return 0, fmt.Errorf("Property `%s` does not accept region writes.", property.Name)
+	}
+	whole := i.ValueOf(index)
+	tensor := data.AsTensor(whole)
+	if tensor == nil {
+		return 0, fmt.Errorf("Property `%s` holds no tensor to take a region of.", property.Name)
+	}
+	if data.AsTensor(elements) == nil {
+		return 0, fmt.Errorf("Property `%s` cannot take a region that is no tensor.", property.Name)
+	}
+	if element := elements.Type().Element; element != tensor.Type().Element {
+		return 0, fmt.Errorf("Property `%s` is %s and cannot take a region of Tensor<%s>.", property.Name, tensor, element)
+	}
+	size := elements.Type().Sizes
+	if !data.RegionFits(tensor.Type().Sizes, offset, size) {
+		return 0, fmt.Errorf("Property `%s` is %s and %s.", property.Name, tensor, data.DescribeMissingRegion(offset, size))
+	}
+	i.mu.Lock()
+	current := i.ages[index]
+	i.mu.Unlock()
+	if baseAge != nil && *baseAge != current {
+		return 0, &core.Error{Type: core.Exception, Code: core.RevisionConflict,
+			Message: fmt.Sprintf("Property `%s` is at revision %d and the write builds on revision %d.", property.Name, current, *baseAge)}
+	}
+	region := &data.TensorRegion{Offset: append([]int{}, offset...), Value: elements}
+	// The resource sees the write before anything has changed.
+	if handler, ok := i.Resource.(RegionWriteHandler); ok {
+		if err := handler.RegionWriting(ctx, property, *region); err != nil {
+			return 0, err
+		}
+	}
+	if err := tensor.AssignRegion(*region); err != nil {
+		return 0, err
+	}
+	return i.commitRegion(index, whole, region), nil
+}
+
+// ReadRegion copies a region out of tensor property index together with the age the property
+// has, and hands both to reader before the lock that orders the changes of the resource is
+// released. What reader queues is therefore in order with the notifications of the property:
+// every modification up to that age has reached the listeners before it, and every later one
+// reaches them after it.
+func (i *Instance) ReadRegion(index int, offset, size []int, reader func(age uint64, region data.AnyTensor)) error {
+	if index < 0 || index >= len(i.Type.Properties) {
+		return fmt.Errorf("%s has no property %d.", i.Type.Name(), index)
+	}
+	property := i.Type.Properties[index]
+	i.journal.Lock()
+	defer i.journal.Unlock()
+	tensor := data.AsTensor(i.ValueOf(index))
+	if tensor == nil {
+		return fmt.Errorf("Property `%s` holds no tensor to take a region of.", property.Name)
+	}
+	if !data.RegionFits(tensor.Type().Sizes, offset, size) {
+		return fmt.Errorf("Property `%s` is %s and %s.", property.Name, tensor, data.DescribeMissingRegion(offset, size))
+	}
+	part, err := tensor.CopyRegion(offset, size)
+	if err != nil {
+		return err
+	}
+	i.mu.Lock()
+	age := i.ages[index]
+	i.mu.Unlock()
+	reader(age, part)
 	return nil
+}
+
+// Synchronize calls f with the position of the latest change while no change is made to the
+// resource and none is told to its listeners. A listener that f registers is told every change
+// after that position and none before it, and what f reads of the resource is its state at that
+// position. f must not modify the resource.
+func (i *Instance) Synchronize(f func(cursor Cursor)) {
+	i.journal.Lock()
+	defer i.journal.Unlock()
+	f(i.Cursor())
 }
 
 func (i *Instance) bind() {
@@ -238,6 +378,8 @@ func (i *Instance) nextCursorLocked() Cursor {
 }
 
 func (i *Instance) modified(index int, value any) {
+	i.journal.Lock()
+	defer i.journal.Unlock()
 	i.mu.Lock()
 	cursor := i.nextCursorLocked()
 	now := time.Now().UTC()
@@ -255,6 +397,8 @@ func (i *Instance) modified(index int, value any) {
 }
 
 func (i *Instance) eventOccurred(index int, value any) {
+	i.journal.Lock()
+	defer i.journal.Unlock()
 	i.mu.Lock()
 	cursor := i.nextCursorLocked()
 	listeners := append([]*func(EventOccurred){}, i.eventListeners...)

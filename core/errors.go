@@ -66,6 +66,9 @@ const (
 	AlreadyAttached
 	ConnectionLimitExceeded
 	CursorExpired
+	// RevisionConflict refuses a conditional region write whose base is not the age of the
+	// property.
+	RevisionConflict
 )
 
 var codeNames = [...]string{
@@ -80,6 +83,7 @@ var codeNames = [...]string{
 	"AlreadyUnsubscribed", "NotSubscribable", "ParseError", "Timeout", "NotSupported",
 	"NotImplemented", "NotAllowed", "RateLimitExceeded", "ParserLimitExceeded",
 	"AttachmentLimitExceeded", "AlreadyAttached", "ConnectionLimitExceeded", "CursorExpired",
+	"RevisionConflict",
 }
 
 func (c ExceptionCode) String() string {

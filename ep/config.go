@@ -74,7 +74,30 @@ type Config struct {
 	// expects to be proved.
 	Identity, ResponderIdentity string
 	EncryptionProviders         []security.EncryptionProvider
+
+	// MaximumTensorSize is the size in bytes up to which a tensor the peer sent without its
+	// elements (a head) is loaded without being asked for. With the default of 0 nothing loads
+	// by itself: the property reads as nil until RemoteResource.LoadTensor is called.
+	MaximumTensorSize int64
+	// TensorChunkSize is the target size in bytes of a chunk asked for while a tensor loads;
+	// 0 means DefaultTensorChunkSize.
+	TensorChunkSize int
+	// TensorFetchWindow is the number of chunk requests a loading tensor keeps outstanding; 0
+	// means DefaultTensorFetchWindow.
+	TensorFetchWindow int
+	// InlineTensorLimit, on a node, makes every tensor of more bytes than this travel as a head,
+	// without its elements, whatever the peer allows. 0, the default, leaves the decision to
+	// the limits the peer advertises.
+	InlineTensorLimit int64
 }
+
+const (
+	// DefaultTensorChunkSize is the target size of a chunk of a loading tensor: 1 MiB.
+	DefaultTensorChunkSize = 1024 * 1024
+	// DefaultTensorFetchWindow is the number of chunk requests of one loading tensor that are
+	// outstanding at a time.
+	DefaultTensorFetchWindow = 4
+)
 
 // NormalizeEndpoint validates an endpoint and adds DefaultPort when it has no port. Explicit
 // ports are kept; http(s) URLs are returned unchanged.

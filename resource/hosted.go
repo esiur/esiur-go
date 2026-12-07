@@ -16,7 +16,12 @@ type HostedProperty struct {
 	// GoName is the name of the Go field.
 	GoName   string
 	ReadOnly bool
-	Type     reflect.Type
+	// RegionWritable lets a peer change a part of this property's tensor with a region write.
+	// It is the `regionwritable` option of the field's `esiur` tag. A region write does not go
+	// through Set, so it is refused unless the property says so. It is local to the node and
+	// not part of the definition a peer receives.
+	RegionWritable bool
+	Type           reflect.Type
 	// Declared is the type peers are shown: the Go type's, or the tensor of the `tensor` tag.
 	Declared data.Tru
 	field    []int
@@ -202,7 +207,10 @@ func describe(t reflect.Type, id uint64, types *data.TypeRegistry, nameOf data.N
 			if err != nil {
 				return nil, err
 			}
-			hp := HostedProperty{Name: name, GoName: f.Name, ReadOnly: opts["readonly"], Type: vt, Declared: declared, field: f.Index}
+			hp := HostedProperty{Name: name, GoName: f.Name, ReadOnly: opts["readonly"], RegionWritable: opts["regionwritable"], Type: vt, Declared: declared, field: f.Index}
+			if hp.RegionWritable && hp.ReadOnly {
+				return nil, fmt.Errorf("esiur: Property `%s.%s` is read-only and cannot be region writable.", st.Name(), f.Name)
+			}
 			flags := 0
 			if hp.ReadOnly {
 				flags = data.PropertyReadOnly

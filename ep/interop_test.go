@@ -105,8 +105,14 @@ type tsServer struct {
 }
 
 func startTsServer(t *testing.T) tsServer {
+	return startTsServerWith(t, map[string]any{})
+}
+
+// startTsServerWith starts the esiur-ts server with options of tools/ts-test-server.mjs.
+func startTsServerWith(t *testing.T, options map[string]any) tsServer {
 	root := tsRoot(t)
-	p := startNode(t, filepath.Join("..", "tools", "ts-test-server.mjs"), root)
+	opts, _ := json.Marshal(options)
+	p := startNode(t, filepath.Join("..", "tools", "ts-test-server.mjs"), root, string(opts))
 	m := p.next(t)
 	raw, _ := json.Marshal(m)
 	var s tsServer
