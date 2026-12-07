@@ -30,7 +30,7 @@ go get github.com/esiur/esiur-go
 | Dynamic values, typed lists/maps/tuples, group-varint integer arrays, Tru | Done, byte-identical to esiur-ts on its 58 value vectors |
 | TypeDefs: indexed structures, `TypeDefInfo` and member infos, signatures, records, enums, `TypeRegistry` | Done, byte-identical to esiur-ts on its TypeDef, signature and name64 vectors |
 | EP packets (`packet`) | Done; compose and parse match esiur-ts on every header byte, every truncation and the edge cases |
-| `ep.Connection`: anonymous handshake (both roles), request/reply correlation, progress/warning/chunk replies, notifications, limits exchange | Done. Not yet: reconnect, keep-alive |
+| `ep.Connection`: anonymous handshake (both roles), request/reply correlation, progress/warning/chunk replies, notifications, limits exchange, the `Features` header (`RemoteFeatures`, `Supports`), answering `KeepAlive` | Done. Not yet: reconnect, sending keep-alives |
 | Remote resources (`ep.RemoteResource`): attach/get, TypeDef fetching, property snapshots and notifications, calls, writes, ref-counted event subscriptions, resource references (including cycles) | Done. Not yet: streaming functions, historical replay, reattach, TypeDef sync, records/enums from a peer's TypeDefs |
 | Hosting (`resource`): `Base`, `Property[T]`, `Event[T]`, exported methods, `Instance`, `Warehouse`, `MemoryStore`, permissions managers | Done. Not yet: static functions, historical members, persistent stores |
 | Server-side handlers: attach, detach, link lookup, TypeDef by id / by resource, invoke, set property, subscribe, unsubscribe | Done. Answered `NotImplemented`: reattach, TypeDef sync, query, create/delete/move, streams, journal |

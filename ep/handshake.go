@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -40,10 +41,98 @@ func requireProtocolVersion(headers map[uint8]any) error {
 		"Protocol version mismatch: this peer speaks version %d and the remote peer speaks version %v.", ProtocolVersion, stated)
 }
 
+// Feature names something a peer answers or understands beyond the baseline of the protocol
+// version. A peer lists its features in the Features header of the handshake, and an optional
+// feature is used only towards a peer that lists it. Numbers are never reused.
+type Feature uint16
+
+const (
+	// FeatureReattach: the peer answers ReattachResource.
+	FeatureReattach Feature = 1
+	// FeatureReattachRegions: the peer reads the Ages argument of a reattach and answers with
+	// Regions.
+	FeatureReattachRegions Feature = 2
+	// FeatureJournal: the peer answers QueryResourceJournal.
+	FeatureJournal Feature = 3
+	// FeatureKeepAlive: the peer answers KeepAlive.
+	FeatureKeepAlive Feature = 4
+)
+
+// LocalFeatures are the features this library lists.
+func LocalFeatures() []Feature { return []Feature{FeatureKeepAlive} }
+
+// localFeaturesValue is the list as it travels: a TypedList<UInt16>.
+func localFeaturesValue() []uint16 {
+	features := LocalFeatures()
+	out := make([]uint16, len(features))
+	for i, f := range features {
+		out[i] = uint16(f)
+	}
+	return out
+}
+
+// readFeatures reads the Features header of a peer: a list of integers of any width. An absent
+// header, and a value that is not a list of integers, is no feature; a number that names no
+// feature a UInt16 can hold is ignored.
+func readFeatures(value any) []Feature {
+	if value == nil {
+		return nil
+	}
+	// A list of UInt8 decodes to the Go value raw data decodes to, so both are read as a list.
+	rv := reflect.ValueOf(value)
+	if rv.Kind() != reflect.Slice {
+		return nil
+	}
+	out := make([]Feature, 0, rv.Len())
+	seen := map[Feature]bool{}
+	for i := 0; i < rv.Len(); i++ {
+		item := rv.Index(i).Interface()
+		var n uint64
+		switch v := item.(type) {
+		case bool:
+			return nil
+		case uint64:
+			n = v
+		case uint:
+			n = uint64(v)
+		case float32, float64:
+			return nil
+		default:
+			i64, ok := data.ToInt64(item)
+			if !ok {
+				return nil
+			}
+			if i64 < 0 {
+				continue
+			}
+			n = uint64(i64)
+		}
+		if f := Feature(n); n <= 0xFFFF && !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// RemoteFeatures are the features the peer listed in its handshake, in the order it listed
+// them; none before the handshake and for a peer that listed none.
+func (c *Connection) RemoteFeatures() []Feature {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return readFeatures(c.remoteHeaders[packet.HeaderFeatures])
+}
+
+// Supports reports whether the peer listed feature.
+func (c *Connection) Supports(feature Feature) bool {
+	return slices.Contains(c.RemoteFeatures(), feature)
+}
+
 func (c *Connection) limitHeaders() map[uint8]any {
 	p := c.parser
 	return map[uint8]any{
 		packet.HeaderVersion:                    ProtocolVersion,
+		packet.HeaderFeatures:                   localFeaturesValue(),
 		packet.HeaderMaximumPacketSize:          p.MaximumPacketSize,
 		packet.HeaderMaximumAllocationSize:      p.MaximumAllocationSize,
 		packet.HeaderMaximumCollectionItems:     p.MaximumCollectionItems,

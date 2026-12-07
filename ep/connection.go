@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/url"
 	"reflect"
 	"sync"
@@ -96,6 +97,8 @@ type Connection struct {
 	remoteIdentity  string
 	sessionKey      []byte
 	isClosed        bool
+	// lastKeepAlive is when the peer's previous KeepAlive arrived (zero before the first).
+	lastKeepAlive time.Time
 	// How tensors the peer sent without their elements are loaded (see Config).
 	maximumTensorSize int64
 	tensorChunkSize   int
@@ -858,13 +861,24 @@ func (c *Connection) dispatch(p *packet.Packet) error {
 }
 
 func (c *Connection) processRequest(action uint8, callbackID uint32, tdu *data.ParsedTdu) {
+	if action == packet.KeepAlive {
+		// Answered by every connection, with or without a warehouse: it is a listed feature.
+		c.keepAlive(callbackID, tdu)
+		return
+	}
 	if c.hosted != nil && c.hosted.handles(action) {
 		c.hosted.run(action, callbackID, tdu)
 		return
 	}
 	if c.OnRequest != nil {
 		go func() {
-			defer recoverLog("request handler")
+			// Every request is answered: a handler that panics has not answered.
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("esiur: request handler failed: %v", r)
+					_ = c.SendError(core.Exception, callbackID, core.RuntimeException, fmt.Sprint(r))
+				}
+			}()
 			c.OnRequest(c, action, callbackID, tdu)
 		}()
 		return
@@ -890,16 +904,84 @@ func knownRequest(action uint8) bool {
 	return false
 }
 
+// knownReply reports a reply code of protocol version 2.
+func knownReply(action uint8) bool {
+	switch action {
+	case packet.ReplyCompleted, packet.ReplyPropagated, packet.ReplyStream,
+		packet.ReplyPermissionError, packet.ReplyExecutionError,
+		packet.ReplyProgress, packet.ReplyChunk, packet.ReplyWarning:
+		return true
+	}
+	return false
+}
+
+// keepAlive answers KeepAlive, which carries [time, interval]: the sender's time and the
+// milliseconds since its previous keep-alive. The answer is [time, jitter]: this peer's time and
+// how far, in milliseconds, the interval is from the time since this peer received the previous
+// keep-alive; 0 for the first.
+func (c *Connection) keepAlive(callbackID uint32, tdu *data.ParsedTdu) {
+	refuse := func(message string) {
+		_ = c.SendError(core.Management, callbackID, core.ParseError, message)
+	}
+	value, err := c.Decode(tdu)
+	if err != nil {
+		refuse(err.Error())
+		return
+	}
+	values := asList(value)
+	if len(values) < 2 {
+		refuse("The request needs 2 values.")
+		return
+	}
+	if _, isTime := values[0].(time.Time); !isTime {
+		refuse("The time must be a DateTime.")
+		return
+	}
+	interval, err := asInt(values[1])
+	if err != nil || interval < 0 {
+		refuse("The interval must be an unsigned integer.")
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	previous := c.lastKeepAlive
+	c.lastKeepAlive = now
+	c.mu.Unlock()
+	jitter := int64(0)
+	if !previous.IsZero() {
+		jitter = now.Sub(previous).Milliseconds() - interval
+		if jitter < 0 {
+			jitter = -jitter
+		}
+		if jitter < 0 || jitter > math.MaxUint32 {
+			jitter = math.MaxUint32
+		}
+	}
+	_ = c.SendReply(packet.ReplyCompleted, callbackID, now.UTC(), uint32(jitter))
+}
+
 func (c *Connection) dispatchReply(action uint8, callbackID uint32, tdu *data.ParsedTdu) {
 	c.mu.Lock()
 	p := c.requests[callbackID]
-	final := action == packet.ReplyCompleted || action == packet.ReplyPermissionError || action == packet.ReplyExecutionError
+	known := knownReply(action)
+	final := !known || action == packet.ReplyCompleted || action == packet.ReplyPermissionError || action == packet.ReplyExecutionError
 	if p != nil && final {
 		delete(c.requests, callbackID)
 	}
 	c.mu.Unlock()
 	if p == nil {
 		return // abandoned, or already answered
+	}
+	if !known {
+		// A reply code of a later protocol: what it says cannot be known, so the request ends
+		// here instead of waiting for an answer that may never be understood.
+		unsupported := core.ManagementError(core.NotSupported, "Reply 0x%02X is not supported.", action)
+		if p.ordered != nil {
+			c.inOrder(false, func() { p.ordered(nil, unsupported) })
+		} else {
+			p.done <- reply{err: unsupported}
+		}
+		return
 	}
 	value, err := c.Decode(tdu)
 	if p.ordered != nil {

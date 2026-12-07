@@ -45,6 +45,15 @@ release speaks protocol version 2, the version of the esiur-dotnet and esiur-ts 
 - A request whose code this library does not know is answered with the error `NotSupported`
   instead of silence.
 
+- **Compatibility contract** (`docs/protocol-compatibility.md` of esiur-dotnet). A peer lists what
+  it answers in the new session header `Features` (23): `ep.Feature`, `Connection.RemoteFeatures`
+  and `Connection.Supports`. This library lists `KeepAlive`, which it now answers. An unknown
+  reply code ends its request instead of leaving it pending; a notification whose value cannot be
+  decoded is dropped and the property resynchronized, and the connection stays open.
+- Permission denials now use the codes of esiur-dotnet: a denied `SetProperty` is
+  `Exception`/`SetPropertyDenied` and a denied call `Management`/`InvokeDenied` (both were
+  `AccessDenied`).
+
 ### Not in this release
 
 - The casting rules: a declared tensor takes a tensor of its element type and nothing else, not a

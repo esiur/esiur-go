@@ -1287,25 +1287,31 @@ func TestARegionThatDoesNotFitAHeadAsksForTheWholeState(t *testing.T) {
 	}
 }
 
-// A head is valid as the value of a property notification and nowhere else in it.
-func TestAHeadOutsideTheStateOfAPropertyClosesTheConnection(t *testing.T) {
+// A head is valid as the value of a property notification and nowhere else in it. In an item
+// before the value it is a malformed notification, which closes the connection; in the value
+// of an event, or inside the value of a property, it is a value that cannot be decoded, which
+// is dropped (see TestANotificationWhoseValueCannotBeDecodedIsDropped).
+func TestAHeadOutsideTheStateOfAPropertyIsNeverTaken(t *testing.T) {
 	head, _ := data.NewTensorHead(data.TruFloat32, 4, 2)
 	now := time.Now().UTC()
-	for name, send := range map[string]func(peer *scriptedPeer){
-		"as the value of an event": func(peer *scriptedPeer) {
+	for name, c := range map[string]struct {
+		send   func(peer *scriptedPeer)
+		closes bool
+	}{
+		"as the value of an event": {func(peer *scriptedPeer) {
 			peer.notify(packet.EventOccurred, scriptedID, scriptedGeneration, uint64(11), now, uint16(0), head)
-		},
-		"as the offset of a region": func(peer *scriptedPeer) {
+		}, false},
+		"as the offset of a region": {func(peer *scriptedPeer) {
 			peer.notify(packet.PropertyRegionModified, scriptedID, scriptedGeneration, uint64(11), now, uint16(0), uint64(10), head, rowOf(1, 1))
-		},
-		"inside the value of a property": func(peer *scriptedPeer) {
+		}, true},
+		"inside the value of a property": {func(peer *scriptedPeer) {
 			peer.notify(packet.PropertyModified, scriptedID, scriptedGeneration, uint64(11), now, uint16(0), []any{head})
-		},
+		}, false},
 	} {
 		peer, r := scripted(t)
-		send(peer)
-		if !peer.isClosed() || r.Age("weights") != 10 {
-			t.Fatalf("a head %s was taken", name)
+		c.send(peer)
+		if peer.isClosed() != c.closes || r.Age("weights") != 10 {
+			t.Fatalf("a head %s: closed %v, age %d", name, peer.isClosed(), r.Age("weights"))
 		}
 	}
 	// And as a reply: the value of GetPropertyRegion is never a head.

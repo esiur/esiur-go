@@ -148,6 +148,9 @@ const (
 	HeaderMaximumCollectionItems     AuthHeader = 20
 	HeaderMaximumTypeMetadataDepth   AuthHeader = 21
 	HeaderMaximumEncryptedRecordSize AuthHeader = 22
+	// HeaderFeatures lists what this peer answers or understands beyond the baseline of the
+	// protocol version: a TypedList<UInt16> of feature numbers.
+	HeaderFeatures AuthHeader = 23
 )
 
 // AuthenticationMode says which parties prove identity during the handshake.

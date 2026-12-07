@@ -235,6 +235,55 @@ func (p *Parser) DecodeListWithState(tdu *ParsedTdu, stateAt int) (any, error) {
 	return items, nil
 }
 
+// DecodeNotificationList decodes the items of a notification up to its value, item valueAt. The
+// items before the value are the ones every version reads the same way, so one that cannot be
+// decoded is an error. The value is whatever the sender's version can send: when it cannot be
+// decoded the items before it are returned with valueErr saying why, for the receiver to drop
+// the notification and keep the connection. Items after the value belong to a later version;
+// they are not decoded. withState reads the value as the state of a property, where a tensor
+// head is valid.
+func (p *Parser) DecodeNotificationList(tdu *ParsedTdu, valueAt int, withState bool) (items []any, valueErr, err error) {
+	if tdu.Class != TduDynamic || tdu.Identifier != IDList {
+		return nil, nil, parseErr("A notification carries a list.")
+	}
+	items = []any{}
+	offset, ends := tdu.PayloadOffset, tdu.PayloadOffset+tdu.PayloadLength
+	var previous *ParsedTdu
+	for offset < ends && len(items) <= valueAt {
+		isValue := len(items) == valueAt
+		// A value of a type this version does not know fails here, where its metadata is read.
+		current, err := p.child(tdu.Data, offset, ends)
+		if err != nil {
+			if isValue {
+				return items, err, nil
+			}
+			return nil, nil, err
+		}
+		if current.Identifier == IDTypeContinuation && previous != nil {
+			inherit(current, previous)
+		}
+		var v any
+		if isValue && withState {
+			v, err = p.decodeState(current, 1)
+		} else {
+			v, err = p.decode(current, 1)
+		}
+		if err != nil {
+			if isValue {
+				return items, err, nil
+			}
+			return nil, nil, err
+		}
+		items = append(items, v)
+		if err := ensureCollectionCount(len(items), p.Limits.MaximumCollectionItems); err != nil {
+			return nil, nil, err
+		}
+		offset += current.TotalLength
+		previous = current
+	}
+	return items, nil, nil
+}
+
 // ---- chunks -----------------------------------------------------------------------------------
 
 // TensorBox is a rectangular part of a tensor without its elements: where it starts and its

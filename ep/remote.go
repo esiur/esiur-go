@@ -2,6 +2,7 @@ package ep
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"reflect"
@@ -1077,9 +1078,20 @@ func (c *Connection) resolveResource(ctx context.Context, id uint32) (*RemoteRes
 // resources are attached first, and nothing overtakes a notification still waiting for that,
 // so listeners see changes in the order the peer made them.
 func (c *Connection) resourceNotification(action uint8, tdu *data.ParsedTdu) error {
-	values, err := c.decodeNotification(action, tdu)
+	values, valueErr, err := c.decodeNotification(action, tdu)
 	if err != nil {
 		return err
+	}
+	if valueErr != nil {
+		// A value past a parser limit is refused like any other packet past one.
+		if errors.Is(valueErr, data.ErrLimit) {
+			return valueErr
+		}
+		// A value this version cannot decode, such as a type of a later one: the notification
+		// is dropped and the connection kept. It takes its place in the order of arrival, so
+		// the copy is marked after the changes before it were applied.
+		c.inOrder(false, func() { c.dropNotification(action, values, valueErr) })
+		return nil
 	}
 	if !hasRemoteReference(values) {
 		c.inOrder(false, func() { c.applyNotification(action, values) })
@@ -1097,53 +1109,91 @@ func (c *Connection) resourceNotification(action uint8, tdu *data.ParsedTdu) err
 	return nil
 }
 
-// decodeNotification decodes the values of a resource notification. The value of a
-// PropertyModified and of a PropertyRegionModified is the state of a property, where a tensor
-// may arrive without its elements; a head anywhere else stays a parse error.
-func (c *Connection) decodeNotification(action uint8, tdu *data.ParsedTdu) (any, error) {
+// decodeNotification decodes the values of a resource notification, up to its value: the items
+// a later version appends after it are not read. The value of a PropertyModified and of a
+// PropertyRegionModified is the state of a property, where a tensor may arrive without its
+// elements; a head anywhere else stays a parse error. A value that cannot be decoded is
+// reported as valueErr, with the items before it; anything else that cannot be decoded is err.
+func (c *Connection) decodeNotification(action uint8, tdu *data.ParsedTdu) (values []any, valueErr, err error) {
 	if tdu == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	switch action {
 	case packet.PropertyModified:
-		return c.Parser().DecodeListWithState(tdu, 5)
+		return c.Parser().DecodeNotificationList(tdu, 5, true)
 	case packet.PropertyRegionModified:
-		return c.Parser().DecodeListWithState(tdu, 7)
+		return c.Parser().DecodeNotificationList(tdu, 7, true)
 	}
-	return c.Decode(tdu)
+	return c.Parser().DecodeNotificationList(tdu, 5, false)
+}
+
+// notificationTarget reads the items every resource notification starts with: the resource,
+// the cursor of the change and the member's index. ok is false when there is nothing to do:
+// the resource is not attached, or the items are malformed and the connection was closed.
+func (c *Connection) notificationTarget(values []any) (r *RemoteResource, cursor resource.Cursor, index int, ok bool) {
+	fail := func(err error) {
+		log.Printf("esiur: closing a connection after a malformed notification: %v", err)
+		c.Close()
+	}
+	if len(values) < 5 {
+		fail(fmt.Errorf("a notification carries six values, and eight for a region"))
+		return nil, cursor, 0, false
+	}
+	id, err := asInt(values[0])
+	if err != nil {
+		fail(err)
+		return nil, cursor, 0, false
+	}
+	c.mu.Lock()
+	r = c.attached[uint32(id)]
+	c.mu.Unlock()
+	if r == nil {
+		return nil, cursor, 0, false // detached, or still being attached
+	}
+	if cursor, err = resource.CursorFromWire(values[1], values[2]); err != nil {
+		fail(err)
+		return nil, cursor, 0, false
+	}
+	position, err := asInt(values[4])
+	if err != nil {
+		fail(err)
+		return nil, cursor, 0, false
+	}
+	return r, cursor, int(position), true
+}
+
+// dropNotification is the end of a notification whose value could not be decoded. An event is
+// lost. A property is no longer what the node holds, so its copy is marked and the whole state
+// asked for.
+func (c *Connection) dropNotification(action uint8, values []any, reason error) {
+	r, cursor, index, ok := c.notificationTarget(values)
+	if !ok {
+		return
+	}
+	log.Printf("esiur: dropping notification 0x%02X of resource %d, member %d: %v", action, r.instanceID, index, reason)
+	if action == packet.EventOccurred {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	previous, had := r.propertyCursors[index]
+	if r.typeDef.PropertyAt(index) == nil || isStale(previous, had, cursor) {
+		return
+	}
+	r.requestResynchronizationLocked(index, cursor.Revision)
 }
 
 func (c *Connection) applyNotification(action uint8, value any) {
 	// [instance id, generation, revision, date, member index, value], and for a region
 	// [instance id, generation, revision, date, member index, base age, offset, elements]
 	values := asList(value)
-	fail := func(err error) {
-		log.Printf("esiur: closing a connection after a malformed notification: %v", err)
-		c.Close()
-	}
 	if len(values) < 6 || (action == packet.PropertyRegionModified && len(values) < 8) {
-		fail(fmt.Errorf("a notification carries six values, and eight for a region"))
+		log.Printf("esiur: closing a connection after a malformed notification: a notification carries six values, and eight for a region")
+		c.Close()
 		return
 	}
-	id, err := asInt(values[0])
-	if err != nil {
-		fail(err)
-		return
-	}
-	c.mu.Lock()
-	r := c.attached[uint32(id)]
-	c.mu.Unlock()
-	if r == nil {
-		return // detached, or still being attached
-	}
-	cursor, err := resource.CursorFromWire(values[1], values[2])
-	if err != nil {
-		fail(err)
-		return
-	}
-	index, err := asInt(values[4])
-	if err != nil {
-		fail(err)
+	r, cursor, index, ok := c.notificationTarget(values)
+	if !ok {
 		return
 	}
 	date, _ := values[3].(time.Time)

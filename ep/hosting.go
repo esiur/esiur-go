@@ -20,7 +20,8 @@ import (
 // resource it attached to.
 //
 // Not ported yet, and answered NotImplemented: reattach, TypeDef synchronization, queries,
-// creating, deleting and moving resources, streaming calls and journal queries.
+// creating, deleting and moving resources, streaming calls and journal queries. KeepAlive is
+// answered by the connection itself.
 type hostedSession struct {
 	conn      *Connection
 	warehouse *resource.Warehouse
@@ -484,7 +485,7 @@ func (h *hostedSession) invoke(callbackID uint32, tdu *data.ParsedTdu) error {
 	}
 	function := &instance.Type.Functions[position]
 	member := instance.Type.TypeDef.FunctionAt(int(position))
-	if err := h.permit(r, security.ActionExecute, member, core.AccessDenied); err != nil {
+	if err := h.permit(r, security.ActionExecute, member, core.InvokeDenied); err != nil {
 		return err
 	}
 	var raw any
@@ -540,8 +541,9 @@ func (h *hostedSession) setProperty(callbackID uint32, tdu *data.ParsedTdu) erro
 	}
 	property := instance.Type.Properties[position]
 	member := instance.Type.TypeDef.PropertyAt(int(position))
-	if err := h.permit(r, security.ActionSetProperty, member, core.AccessDenied); err != nil {
-		return err
+	// Refused as a region write is: an Exception, SetPropertyDenied.
+	if v := h.warehouse.Evaluate(r, h.conn.Session(), security.ActionSetProperty, member, h.conn); !v.Allowed {
+		return &refusal{core.Exception, core.SetPropertyDenied, v.Reason}
 	}
 	if property.ReadOnly {
 		return refuse(core.ReadOnlyProperty, "'%s' is read-only.", property.Name)
