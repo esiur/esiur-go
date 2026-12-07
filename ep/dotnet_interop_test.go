@@ -1,0 +1,429 @@
+package ep
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/esiur/esiur-go/core"
+	"github.com/esiur/esiur-go/data"
+)
+
+// Tensors beyond one packet and region writes against a real esiur-dotnet peer, in both
+// directions. The peer is the InteropServer of esiur-ts (esiur-ts/interop, built with
+// `dotnet build -c Release`): these tests run when ESIUR_DOTNET_INTEROP holds the path of its
+// InteropServer.dll and `dotnet` is on the PATH, and are skipped otherwise.
+//
+// As a node it hosts sys/large (interop/LargeTensorProbe.cs): weights, 64 x 256 Float32 with
+// element i = i / 2, region writable, and plain, which is not. As a client it runs
+// interop/LargeTensorClient.cs against a node that hosts the same.
+
+func dotnetInterop(t *testing.T) string {
+	t.Helper()
+	dll := os.Getenv("ESIUR_DOTNET_INTEROP")
+	if dll == "" {
+		t.Skip("needs the InteropServer.dll of esiur-ts/interop (ESIUR_DOTNET_INTEROP)")
+	}
+	if _, err := os.Stat(dll); err != nil {
+		t.Fatalf("ESIUR_DOTNET_INTEROP: %v", err)
+	}
+	if _, err := exec.LookPath("dotnet"); err != nil {
+		t.Skip("needs dotnet")
+	}
+	return dll
+}
+
+// dotnetLargeElements is the tensor sys/large of the esiur-dotnet node starts with.
+func dotnetLargeElements() []float32 {
+	elements := make([]float32, largeRows*largeColumns)
+	for i := range elements {
+		elements[i] = float32(i) * 0.5
+	}
+	return elements
+}
+
+// dotnetChecksum is LargeTensorProbe.Checksum over a copy.
+func dotnetChecksum(elements []float32) float64 {
+	sum := 0.0
+	for i, v := range elements {
+		sum += float64(v) * float64(i/largeColumns+1)
+	}
+	return sum
+}
+
+// startDotnetNode starts the InteropServer as a node on a free port and returns its endpoint.
+func startDotnetNode(t *testing.T) string {
+	t.Helper()
+	dll := dotnetInterop(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+
+	cmd := exec.Command("dotnet", dll)
+	cmd.Env = append(os.Environ(), fmt.Sprintf("ESIUR_INTEROP_PORT=%d", port))
+	stdin, err := cmd.StdinPipe()
+	must(t, err)
+	stdout, err := cmd.StdoutPipe()
+	must(t, err)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	must(t, cmd.Start())
+	t.Cleanup(func() {
+		stdin.Close()
+		cmd.Process.Kill()
+		cmd.Wait()
+		if t.Failed() && stderr.Len() > 0 {
+			t.Logf("dotnet stderr:\n%s", stderr.String())
+		}
+	})
+
+	ready := make(chan bool, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		told := false
+		for scanner.Scan() {
+			if !told && strings.HasPrefix(scanner.Text(), "ESIUR-INTEROP-READY") {
+				told = true
+				ready <- true
+			}
+		}
+		if !told {
+			ready <- false
+		}
+	}()
+	select {
+	case ok := <-ready:
+		if !ok {
+			t.Fatalf("the esiur-dotnet node ended before it was ready:\n%s", stderr.String())
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("timed out waiting for the esiur-dotnet node")
+	}
+	return fmt.Sprintf("ws://127.0.0.1:%d", port)
+}
+
+// memberOf finds a member of the peer's type whatever the case of its first letter.
+func memberOf(t *testing.T, r *RemoteResource, name string) string {
+	t.Helper()
+	def := r.TypeDef()
+	for _, candidate := range []string{name, strings.ToUpper(name[:1]) + name[1:], strings.ToLower(name[:1]) + name[1:]} {
+		if _, err := def.FindProperty(candidate); err == nil {
+			return candidate
+		}
+		if _, err := def.FindFunction(candidate); err == nil {
+			return candidate
+		}
+	}
+	t.Fatalf("the peer's type has no member %s", name)
+	return ""
+}
+
+// float32s reads a list of Float32 however the peer typed it.
+func float32s(t *testing.T, value any) []float32 {
+	t.Helper()
+	switch v := value.(type) {
+	case []float32:
+		return v
+	case []any:
+		out := make([]float32, len(v))
+		for i, item := range v {
+			f, ok := item.(float32)
+			if !ok {
+				t.Fatalf("item %d is %T", i, item)
+			}
+			out[i] = f
+		}
+		return out
+	}
+	if elements, ok := data.TensorData[float32](value); ok {
+		return elements
+	}
+	t.Fatalf("%T is no list of Float32", value)
+	return nil
+}
+
+func TestGoClientUsesTheLargeTensorOfAnEsiurDotnetNode(t *testing.T) {
+	endpoint := startDotnetNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c, err := Connect(ctx, endpoint, smallClient(0))
+	must(t, err)
+	defer c.Close()
+	large, err := c.Get(ctx, "sys/large")
+	must(t, err)
+	weights, plain := memberOf(t, large, "weights"), memberOf(t, large, "plain")
+	reset, fillRows, rowOf, checksum := memberOf(t, large, "Reset"), memberOf(t, large, "FillRows"), memberOf(t, large, "Row"), memberOf(t, large, "Checksum")
+	invoke := func(name string, args ...any) any {
+		t.Helper()
+		value, err := large.Invoke(ctx, name, args...)
+		must(t, err)
+		return value
+	}
+	nodeRow := func(row int) []float32 {
+		t.Helper()
+		return float32s(t, invoke(rowOf, int32(row)))
+	}
+	nodeChecksum := func() float64 {
+		t.Helper()
+		// esiur-dotnet sends a Float64 in the smallest type that holds it exactly.
+		value := reflect.ValueOf(invoke(checksum))
+		switch {
+		case value.CanFloat():
+			return value.Float()
+		case value.CanInt():
+			return float64(value.Int())
+		case value.CanUint():
+			return float64(value.Uint())
+		}
+		t.Fatalf("Checksum is %v, no number", value)
+		return 0
+	}
+	// inStepWithNode waits until the copy is the node's tensor, by the checksum and by rows.
+	inStepWithNode := func(want []float32, rows ...int) {
+		t.Helper()
+		sum := nodeChecksum()
+		if sum != dotnetChecksum(want) {
+			t.Fatalf("the node's checksum is %v, and %v is expected", sum, dotnetChecksum(want))
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for large.TensorState(weights) != TensorLoaded || dotnetChecksum(weightsOfProperty(t, large, weights)) != sum {
+			if time.Now().After(deadline) {
+				t.Fatalf("the copy (%s) never became the node's tensor", large.TensorState(weights))
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		sameFloats(t, "the copy", weightsOfProperty(t, large, weights), want)
+		for _, row := range rows {
+			sameFloats(t, fmt.Sprintf("the node's row %d", row), nodeRow(row), want[row*largeColumns:(row+1)*largeColumns])
+		}
+	}
+
+	// A known state, whatever ran before.
+	invoke(reset)
+	want := dotnetLargeElements()
+
+	// 65536 bytes are above the 16 KiB this client allows: a head, and what fits is there.
+	head := large.TensorHead(weights)
+	if head == nil || head.String() != "Tensor<Float32>[64,256]" || head.ByteLength() != largeBytes ||
+		large.Value(weights) != nil || large.TensorState(weights) != TensorUnloaded {
+		t.Fatalf("weights is %v with the head %v (%s)", large.Value(weights), head, large.TensorState(weights))
+	}
+	if got := data.AsTensor(large.Value(plain)); got == nil || got.String() != "Tensor<Float32>[2,3]" || large.TensorHead(plain) != nil {
+		t.Fatalf("plain %v", large.Value(plain))
+	}
+
+	// A region of the unloaded tensor.
+	rows, err := large.GetRegion(ctx, weights, []int{5, 0}, []int{2, largeColumns})
+	must(t, err)
+	if got := data.AsTensor(rows).String(); got != "Tensor<Float32>[2,256]" {
+		t.Fatalf("the region is %s", got)
+	}
+	sameFloats(t, "rows 5 and 6", floats(t, rows), want[5*largeColumns:7*largeColumns])
+	if large.TensorState(weights) != TensorUnloaded {
+		t.Fatal("reading a region loaded the tensor")
+	}
+	// A region the reply cannot carry to this client is refused by the node.
+	_, err = large.GetRegion(ctx, weights, []int{0, 0}, []int{largeRows, largeColumns})
+	if code, message := messageOf(t, err); code != core.ParserLimitExceeded {
+		t.Fatalf("a region above the client's allocation limit: %s %q", code, message)
+	}
+
+	// The whole tensor, in chunks of the 16 KiB this client allows: element i is i / 2.
+	var mu sync.Mutex
+	var progress [][2]int64
+	loaded, err := large.LoadTensor(ctx, weights, func(done, total int64) {
+		mu.Lock()
+		progress = append(progress, [2]int64{done, total})
+		mu.Unlock()
+	})
+	must(t, err)
+	sameFloats(t, "the tensor loaded", floats(t, loaded), want)
+	if large.Value(weights) != any(loaded) || large.TensorHead(weights) != nil {
+		t.Fatal("the tensor loaded is not the one the property holds")
+	}
+	eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(progress) == 4 })
+	mu.Lock()
+	if last := progress[len(progress)-1]; last != [2]int64{largeBytes, largeBytes} {
+		t.Fatalf("progress ended at %v", last)
+	}
+	mu.Unlock()
+	inStepWithNode(want, 0, 63)
+
+	// A region write is applied by the node and comes back as a region update.
+	var seen changeLog
+	remove, err := large.OnPropertyChange(weights, seen.add)
+	must(t, err)
+	stale := large.Age(weights)
+	written := rowCounting(1000)
+	revision, err := large.SetRegion(ctx, weights, []int{7, 0}, written)
+	must(t, err)
+	if revision <= stale {
+		t.Fatalf("the write was given revision %d after %d", revision, stale)
+	}
+	eventually(t, func() bool { return large.Age(weights) == revision })
+	changes := seen.get()
+	if len(changes) != 1 || changes[0].Region == nil || changes[0].Head != nil || changes[0].Age != revision ||
+		!reflect.DeepEqual(changes[0].RegionOffset, []int{7, 0}) || changes[0].Region.Value.String() != "Tensor<Float32>[1,256]" {
+		t.Fatalf("the write came back as %+v", changes)
+	}
+	remove()
+	copy(want[7*largeColumns:], written.Data)
+	inStepWithNode(want, 7, 6, 8)
+
+	// A conditional write that builds on a revision the property has left is refused, and
+	// applied when it builds on the revision the property has.
+	eights := rowFilled(8)
+	_, err = large.SetRegionAt(ctx, weights, []int{2, 0}, eights, stale)
+	code, message := messageOf(t, err)
+	if code != core.RevisionConflict || !strings.Contains(message,
+		fmt.Sprintf("is at revision %d and the write builds on revision %d.", revision, stale)) {
+		t.Fatalf("a write that lost: %s %q", code, message)
+	}
+	inStepWithNode(want, 2)
+	retried, err := large.SetRegionAt(ctx, weights, []int{2, 0}, eights, large.Age(weights))
+	must(t, err)
+	if retried <= revision {
+		t.Fatalf("the retry was given revision %d after %d", retried, revision)
+	}
+	eventually(t, func() bool { return large.Age(weights) == retried })
+	copy(want[2*largeColumns:], eights.Data)
+	inStepWithNode(want, 2)
+
+	// A property that is not region writable.
+	_, err = large.SetRegion(ctx, plain, []int{0, 0}, data.MustTensor([]int{1, 3}, []float32{1, 2, 3}))
+	if code, message := messageOf(t, err); !strings.Contains(message, "does not accept region writes.") {
+		t.Fatalf("a write to a property that is not region writable: %s %q", code, message)
+	}
+	if large.Age(weights) != retried {
+		t.Fatal("a refused write changed the tensor")
+	}
+
+	// A load while the node changes rows: the copy ends as the node's tensor. Four rows are
+	// 4 KiB and come with their elements, twenty are above this client's limit and come as heads.
+	type fill struct {
+		row, count int
+		value      float32
+	}
+	fills := []fill{{0, 4, 11}, {30, 20, 12}, {60, 4, 13}, {10, 1, 14}, {20, 20, 15}, {2, 3, 16}, {40, 24, 17}, {33, 1, 18}}
+	during := 0
+	for round := 0; round < 8; round++ {
+		must(t, large.UnloadTensor(weights))
+		if large.TensorState(weights) != TensorUnloaded {
+			t.Fatal("the tensor was not unloaded")
+		}
+		var done atomic.Int32
+		writing := make(chan error, 1)
+		go func() {
+			for _, f := range fills {
+				if _, err := large.Invoke(ctx, fillRows, int32(f.row), int32(f.count), f.value+float32(round)); err != nil {
+					writing <- err
+					return
+				}
+				done.Add(1)
+			}
+			writing <- nil
+		}()
+		// Odd rounds start the load after the first change, even ones with it.
+		if round%2 == 1 {
+			for done.Load() == 0 {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		before := done.Load()
+		_, err = large.LoadTensor(ctx, weights, nil)
+		must(t, err)
+		during += int(done.Load() - before)
+		must(t, <-writing)
+		for _, f := range fills {
+			for i := f.row * largeColumns; i < (f.row+f.count)*largeColumns; i++ {
+				want[i] = f.value + float32(round)
+			}
+		}
+		inStepWithNode(want, 0, 2, 10, 33, 49, 63)
+	}
+	if during == 0 {
+		t.Error("no load was running while the node changed the tensor")
+	}
+	t.Logf("%d of %d changes were answered while a load was running", during, 8*len(fills))
+
+	// Leave the node as it was found.
+	invoke(reset)
+}
+
+// weightsOfProperty reads the proxy's copy of a tensor property while no update is applied to it.
+func weightsOfProperty(t *testing.T, r *RemoteResource, name string) []float32 {
+	t.Helper()
+	var out []float32
+	must(t, r.View(name, func(value any) {
+		if elements, ok := data.TensorData[float32](value); ok {
+			out = append([]float32{}, elements...)
+		}
+	}))
+	return out
+}
+
+func TestEsiurDotnetClientUsesTheLargeTensorOfAGoServer(t *testing.T) {
+	dll := dotnetInterop(t)
+	node, large := hostLarge(t, ServerConfig{})
+	// What LargeTensorClient.cs expects: element i is i / 2. Nobody is attached yet.
+	copy(large.Weights.Get().Data, dotnetLargeElements())
+	want, initialAge := large.snapshot()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "dotnet", dll)
+	cmd.Env = append(os.Environ(), "ESIUR_INTEROP_CLIENT_ENDPOINT="+node.ws, "ESIUR_INTEROP_CLIENT_MODE=large")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the esiur-dotnet client failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	lines := map[string]string{}
+	for _, line := range strings.Split(strings.ReplaceAll(stdout.String(), "\r", ""), "\n") {
+		if strings.HasPrefix(line, "ESIUR-DOTNET-LARGE-") {
+			key, rest, _ := strings.Cut(line, " ")
+			lines[key] = rest
+		}
+	}
+	check := func(key, want string) {
+		t.Helper()
+		got, ok := lines["ESIUR-DOTNET-LARGE-"+key]
+		if !ok {
+			t.Errorf("the client did not print ESIUR-DOTNET-LARGE-%s:\n%s", key, stdout.String())
+		} else if got != want {
+			t.Errorf("ESIUR-DOTNET-LARGE-%s %q, want %q", key, got, want)
+		}
+	}
+	check("HEAD", fmt.Sprintf("%dx%d %d", largeRows, largeColumns, largeBytes))
+	check("REGION-OK", "")
+	check("LOADED", fmt.Sprint(largeRows*largeColumns))
+	check("WROTE", fmt.Sprint(initialAge+1))
+	check("CONFLICT", fmt.Sprintf("Property `weights` is at revision %d and the write builds on revision %d.", initialAge+1, initialAge))
+	check("CONDITIONAL", fmt.Sprint(initialAge+2))
+	check("REFUSED", "Property `plain` does not accept region writes.")
+	if len(lines) != 7 {
+		t.Errorf("the client printed %d kinds of lines:\n%s", len(lines), stdout.String())
+	}
+
+	// This node holds the two rows the client wrote, and nothing else has changed.
+	copy(want[7*largeColumns:], rowFilled(5).Data)
+	copy(want[2*largeColumns:], rowFilled(8).Data)
+	elements, age := large.snapshot()
+	if age != initialAge+2 {
+		t.Errorf("the node is at revision %d, want %d", age, initialAge+2)
+	}
+	sameFloats(t, "the node's tensor", elements, want)
+	if got := floats(t, large.Plain.Get()); !reflect.DeepEqual(got, make([]float32, 6)) {
+		t.Errorf("a refused write changed plain: %v", got)
+	}
+}
