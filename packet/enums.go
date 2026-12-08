@@ -68,14 +68,14 @@ const (
 
 // Notification actions, in the low five bits of the header.
 const (
-	PropertyModified   uint8 = 0x0
-	EventOccurred      uint8 = 0x1
+	PropertyModified uint8 = 0x0
+	EventOccurred    uint8 = 0x1
 	// PropertyRegionModified carries a rectangular part of a tensor property.
 	PropertyRegionModified uint8 = 0x2
-	ResourceDestroyed  uint8 = 0x8
-	ResourceReassigned uint8 = 0x9
-	ResourceMoved      uint8 = 0xA
-	SystemFailure      uint8 = 0xB
+	ResourceDestroyed      uint8 = 0x8
+	ResourceReassigned     uint8 = 0x9
+	ResourceMoved          uint8 = 0xA
+	SystemFailure          uint8 = 0xB
 )
 
 // AuthCommand is the top two bits of an authentication packet header.
