@@ -7,7 +7,10 @@
 // Usage: node tools/ts-test-client.mjs <port> [path-to-esiur-ts] [options-json]
 // options: {authenticationMode, encryptionMode, identity, password, serverPassword} (numbers are the
 // AuthenticationMode / EncryptionMode values); without them the connection is anonymous. With
-// {model: true} it also uses the tensor property of sys/model and reports it under "model".
+// {model: true} it also uses the tensor property of sys/model and reports it under "model". With
+// {leases: true} it only calls the functions of sys/lab with tensors above the limits, prints
+// {"phase":"leases", ...}, and ends after a line on stdin (or its end), still connected until then
+// so the server's lease tables can be checked.
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -56,6 +59,53 @@ try {
   print({ phase: "error", message: message(e) });
   process.exit(0);
 }
+if (options.leases) {
+  // Tensors above the limits as arguments and results with a node hosting a Lab
+  // (docs/tensor-arguments.md): one report, {"phase":"leases", ...}, then the client waits for a
+  // line on stdin, connected, and ends.
+  const report = { phase: "leases" };
+  try {
+    const lab = await connection.get("sys/lab");
+    const index = (name) => lab.template.functions.find((f) => f.name === name).index;
+    const counting = (rows, columns) => new Tensor(t.f32, [rows, columns], Float32Array.from({ length: rows * columns }, (_, i) => i));
+    const same = (a, b) => a instanceof Tensor && b instanceof Tensor && a.data.length === b.data.length && a.data.every((v, i) => v === b.data[i]);
+    // An 8 MiB argument, in the list form and in the map form.
+    const x = counting(2048, 1024);
+    report.sum = await lab.sum(x);
+    report.sumIndexed = await connection.invokeWith(lab.ResourceInstanceId, index("sum"), new Map([[0, x]]), {});
+    // A 16 MiB result.
+    const made = await lab.make(4096, 1024);
+    report.make = { shape: [...made.shape], counting: made.data.every((v, i) => v === i) };
+    // An 8 MiB argument that comes back as an 8 MiB result, read back.
+    const echoed = await lab.echo(x);
+    report.echo = echoed !== x && same(echoed, x);
+    // Two heads with an inline tensor between them.
+    connection.inlineTensorLimit = 100;
+    report.three = await lab.three(counting(8, 8), counting(2, 2), counting(10, 10));
+    connection.inlineTensorLimit = 0;
+    // A lease parameter of the node reads one region; the handle it returns is this tensor.
+    report.corner = await lab.corner(x);
+    report.keep = (await lab.keep(x)) === x;
+    // The handle API: a 16 MiB result read in part, returned to its owner, then released.
+    const handle = await connection.invokeLeased(lab.ResourceInstanceId, index("make"), 4096, 1024);
+    report.handle = handle.head.toString();
+    report.handleOdd = (handle.leaseId & 1) === 1;
+    report.region = Array.from((await handle.getRegion([1, 0], [1, 4])).data, Number);
+    report.returned = await lab.sum(handle);
+    handle.release();
+    report.released = handle.isReleased;
+  } catch (e) {
+    report.error = message(e);
+  }
+  print(report);
+  await new Promise((resolve) => {
+    process.stdin.once("data", resolve);
+    process.stdin.once("end", resolve);
+    process.stdin.resume();
+  });
+  connection.close();
+  process.exit(0);
+}
 const greeter = await connection.get("sys/greeter");
 const other = await connection.get("sys/other");
 const names = (members) => members.map((m) => m.name).sort();
@@ -79,6 +129,9 @@ out.cycle = other.partner?.ResourceInstanceId === greeter.ResourceInstanceId;
 
 out.greet = await greeter.greet("TS");
 out.add = await greeter.add(2, 40);
+// The indexed form of the arguments, a TypedMap<UInt8, Dynamic> (docs/tensor-arguments.md).
+const addIndex = greeter.template.functions.find((f) => f.name === "add").index;
+out.addIndexed = await connection.invokeWith(greeter.ResourceInstanceId, addIndex, new Map([[1, 40], [0, 2]]), {});
 out.range = Array.from(await greeter.range(4));
 out.slow = await greeter.slow("quiet");
 try { await greeter.fail(); out.fail = "no error"; } catch (e) { out.fail = message(e); }
@@ -118,6 +171,8 @@ if (options.model) {
     await model.scale(new Tensor(t.f32, [2, 3], new Float32Array(6)));
     out.model.badShape = "no error";
   } catch (e) { out.model.badShape = message(e); }
+  // BFloat16 bit patterns, a NaN with a payload among them, there and back.
+  out.model.negated = tensorOf(await model.negate(new Tensor(t.bf16, [5], new Uint16Array([0x3f80, 0x7fc5, 0x7f80, 0x8000, 0x0001]))));
   out.model.levels = Array.from(model.levels);
 }
 print(out);

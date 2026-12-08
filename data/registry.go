@@ -226,6 +226,34 @@ func (r *TypeRegistry) DefinitionOf(value any) (*TypeDefinition, bool) {
 	return r.ByGoType(t)
 }
 
+// RecordValues is the definition of a registered record and the values of its properties in
+// definition order, as a composer writes them; false for a value that is no registered record.
+// A sender uses it to find the tensors among the fields of a record (docs/tensor-arguments.md,
+// positions 6 and 8).
+func (r *TypeRegistry) RecordValues(value any) (*TypeDefinition, []any, bool) {
+	def, ok := r.DefinitionOf(value)
+	if !ok || def.Kind != KindRecord {
+		return nil, nil, false
+	}
+	rv := indirectStruct(reflect.ValueOf(value))
+	if !rv.IsValid() {
+		return nil, nil, false
+	}
+	values := make([]any, len(def.Properties))
+	for i, prop := range def.Properties {
+		if prop.field != nil {
+			values[i] = rv.FieldByIndex(prop.field).Interface()
+			continue
+		}
+		f, ok := fieldByWireName(rv.Type(), prop.Name)
+		if !ok {
+			return nil, nil, false
+		}
+		values[i] = rv.FieldByIndex(f.Index).Interface()
+	}
+	return def, values, true
+}
+
 // NameOf is the name a TypeDef id stands for.
 func (r *TypeRegistry) NameOf(id uint64) (string, error) {
 	if d, ok := r.ByID(id); ok {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/esiur/esiur-go/core"
 	"github.com/esiur/esiur-go/data"
+	"github.com/esiur/esiur-go/resource"
 )
 
 // Tensors beyond one packet and region writes against a real esiur-dotnet peer, in both
@@ -425,5 +426,131 @@ func TestEsiurDotnetClientUsesTheLargeTensorOfAGoServer(t *testing.T) {
 	sameFloats(t, "the node's tensor", elements, want)
 	if got := floats(t, large.Plain.Get()); !reflect.DeepEqual(got, make([]float32, 6)) {
 		t.Errorf("a refused write changed plain: %v", got)
+	}
+}
+
+// Leased arguments and results with esiur-dotnet (docs/tensor-arguments.md), both ways. As a
+// node the program hosts sys/lease (interop/LeaseProbe.cs) at its default limits; as a client in
+// the "lease" mode it runs interop/LeaseClient.cs, which leases arguments above 1024 bytes,
+// against a node that hosts total and ramp at sys/lease and leases results above 1024 bytes.
+
+func TestGoClientLeasesArgumentsAndResultsWithAnEsiurDotnetNode(t *testing.T) {
+	endpoint := startDotnetNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c, err := Connect(ctx, endpoint, Config{})
+	must(t, err)
+	defer c.Close()
+	probe, err := c.Get(ctx, "sys/lease")
+	must(t, err)
+	reads := serveCounting(c)
+	invoke := func(name string, args ...any) any {
+		t.Helper()
+		value, err := probe.Invoke(ctx, memberOf(t, probe, name), args...)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return value
+	}
+	calls := invoke("Calls")
+
+	// An 8 MiB argument, above the allocation limit of the node, which reads it.
+	x := counting(2048, 1024)
+	if v := invoke("Total", x); !numberIs(v, triangle(2048*1024)) {
+		t.Fatalf("Total answered %v", v)
+	}
+	if reads.count.Load() == 0 {
+		t.Fatal("the node read nothing of the leased argument")
+	}
+	// Runs of one type: the second leased between two inline tensors.
+	small := counting(2, 2)
+	if v := invoke("Three", small, x, small); !numberIs(v, 6+1000*triangle(2048*1024)+6_000_000) {
+		t.Fatalf("Three answered %v", v)
+	}
+
+	// A 16 MiB result the node leases, loaded by this client.
+	sameTensor(t, "the result", invoke("Ramp", int32(4096), int32(1024)), counting(4096, 1024))
+
+	// A TensorLease parameter of the node reads one region of a leased argument.
+	c.SetInlineTensorLimit(1024)
+	before := reads.count.Load()
+	if v := invoke("Corner", counting(64, 64)); !numberIs(v, 65+66) {
+		t.Fatalf("Corner answered %v", v)
+	}
+	if reads.count.Load() != before+1 {
+		t.Fatalf("the node read %d regions", reads.count.Load()-before)
+	}
+
+	// The handle API: a region read, then the handle returned to the node, which reads nothing.
+	v, err := probe.InvokeLeased(ctx, memberOf(t, probe, "Ramp"), int32(4096), int32(1024))
+	must(t, err)
+	handle, ok := v.(*TensorLease[float32])
+	if !ok || handle.Head().String() != "Tensor<Float32>[4096,1024]" {
+		t.Fatalf("the handle API answered %#v", v)
+	}
+	region, err := handle.Region(ctx, []int{1, 1}, []int{1, 2})
+	if err != nil || !reflect.DeepEqual(region.Data, []float32{1025, 1026}) {
+		t.Fatalf("the region is %v (%v)", region, err)
+	}
+	if v := invoke("Total", handle); !numberIs(v, triangle(4096*1024)) {
+		t.Fatalf("Total of a handle returned to its owner answered %v", v)
+	}
+	if handle.IsLoaded() || handle.IsEnded() {
+		t.Fatal("a handle returned to its owner was loaded or ended")
+	}
+	handle.Release()
+
+	// An argument above the declared maximum is refused before the function runs.
+	_, err = probe.Invoke(ctx, memberOf(t, probe, "Bounded"), counting(32, 32))
+	expectError(t, err, core.Management, core.ParserLimitExceeded, "")
+	if !strings.Contains(err.Error(), "is declared at most 1024 bytes and cannot hold Tensor<Float32>[32,32] (4096 bytes).") {
+		t.Fatalf("the refusal says %q", err.Error())
+	}
+	if after := invoke("Calls"); !numberIs(after, float64(reflect.ValueOf(calls).Convert(reflect.TypeOf(int64(0))).Int())+6) {
+		t.Fatalf("Calls is %v after 6 calls from %v", after, calls)
+	}
+	noLeasesLeft(t, c)
+}
+
+// DotnetLease is what interop/LeaseClient.cs calls at sys/lease.
+type DotnetLease struct {
+	resource.Base
+}
+
+func (*DotnetLease) Total(x *data.Tensor[float32]) float64 {
+	total := 0.0
+	for _, e := range x.Data {
+		total += float64(e)
+	}
+	return total
+}
+
+func (*DotnetLease) Ramp(rows, columns int32) *data.Tensor[float32] {
+	return counting(int(rows), int(columns))
+}
+
+func TestEsiurDotnetClientLeasesArgumentsAndResultsWithAGoNode(t *testing.T) {
+	dll := dotnetInterop(t)
+	node := host(t, ServerConfig{InlineTensorLimit: 1024})
+	must(t, node.warehouse.Put(context.Background(), "sys/lease", &DotnetLease{}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "dotnet", dll)
+	cmd.Env = append(os.Environ(), "ESIUR_INTEROP_CLIENT_ENDPOINT="+node.ws, "ESIUR_INTEROP_CLIENT_MODE=lease")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the esiur-dotnet client failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	var printed []string
+	for _, line := range strings.Split(strings.ReplaceAll(stdout.String(), "\r", ""), "\n") {
+		if strings.HasPrefix(line, "ESIUR-DOTNET-LEASE-") {
+			printed = append(printed, line)
+		}
+	}
+	want := []string{"ESIUR-DOTNET-LEASE-ARGUMENT-OK", "ESIUR-DOTNET-LEASE-RESULT-OK", "ESIUR-DOTNET-LEASE-OK"}
+	if !reflect.DeepEqual(printed, want) {
+		t.Fatalf("the client printed %v, want %v:\n%s", printed, want, stdout.String())
 	}
 }

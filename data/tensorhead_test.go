@@ -100,7 +100,7 @@ func TestAHeadIsAParseErrorWhereAValueIsExpected(t *testing.T) {
 		if !errors.Is(err, ErrParse) || errors.Is(err, ErrLimit) {
 			t.Fatalf("a head %s read as %v, %v", what, value, err)
 		}
-		if !strings.Contains(err.Error(), "Tensor content is 0 bytes") {
+		if !strings.HasSuffix(err.Error(), "requires 8 content bytes; none follow the descriptor.") {
 			t.Fatalf("a head %s is refused with %q", what, err)
 		}
 	}
@@ -110,6 +110,18 @@ func TestAHeadIsAParseErrorWhereAValueIsExpected(t *testing.T) {
 	refused("in a list", MustCompose([]any{1, head}))
 	refused("in a map", MustCompose(Map{{Key: "weights", Value: head}}))
 	refused("in a list of a list", MustCompose([]any{[]any{head}}))
+	// Whatever its size: a head is a value that cannot be decoded, never one that is too large
+	// (docs/tensor-arguments.md, "Where a head is valid").
+	for _, shape := range [][]int{{2048, 1024}, {1 << 20, 1 << 20, 1 << 20}} {
+		large, err := NewTensorHead(TruFloat32, shape...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, err := Parse(MustCompose(large))
+		if !errors.Is(err, ErrParse) || errors.Is(err, ErrLimit) || !strings.HasSuffix(err.Error(), "content bytes; none follow the descriptor.") {
+			t.Fatalf("a head of %s read as %v, %v", large, value, err)
+		}
+	}
 
 	// The one position of a notification that is the state of a property takes it, and no other.
 	parser := NewParser(nil)

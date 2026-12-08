@@ -379,7 +379,10 @@ func TestLoadTensorFetchesTheChunksAndKeepsTheCopyLive(t *testing.T) {
 }
 
 // A load while the node writes regions at random ends with a copy equal to the node's tensor.
+// The writer stops after maximumWrites: unpaced on one CPU it would otherwise starve the load and
+// leave the copy more region notifications behind than it can take before inStep gives up.
 func TestALoadWhileTheNodeWritesEndsWithTheNodesTensor(t *testing.T) {
+	const maximumWrites = 20000
 	for seed := int64(1); seed <= 8; seed++ {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 			node, large := hostLarge(t, ServerConfig{})
@@ -393,7 +396,7 @@ func TestALoadWhileTheNodeWritesEndsWithTheNodesTensor(t *testing.T) {
 			go func() {
 				defer close(written)
 				value := float32(1)
-				for !stop.Load() {
+				for !stop.Load() && writes.Load() < maximumWrites {
 					row := random.Intn(largeRows)
 					count := 1 + random.Intn(min(4, largeRows-row))
 					if err := large.fillRows(row, count, value); err != nil {
@@ -768,7 +771,7 @@ func TestARequestThisLibraryDoesNotKnowIsAnsweredNotSupported(t *testing.T) {
 	c, err := Connect(ctx, node.tcp, Config{})
 	must(t, err)
 	defer c.Close()
-	for _, action := range []uint8{0x07, 0x16, 0x17} {
+	for _, action := range []uint8{0x16, 0x17} {
 		_, err = c.Request(ctx, action, int64(1))
 		var e *core.Error
 		if !errors.As(err, &e) || e.Type != core.Management || e.Code != core.NotSupported ||
@@ -783,7 +786,7 @@ func TestARequestThisLibraryDoesNotKnowIsAnsweredNotSupported(t *testing.T) {
 	}
 	// A pure client answers too: the peer does not wait.
 	server := node.server.Connections()[0]
-	_, err = server.Request(ctx, 0x07)
+	_, err = server.Request(ctx, 0x16)
 	if code, _ := messageOf(t, err); code != core.NotSupported {
 		t.Fatalf("a client asked something it does not know: %v", err)
 	}
@@ -1287,10 +1290,11 @@ func TestARegionThatDoesNotFitAHeadAsksForTheWholeState(t *testing.T) {
 	}
 }
 
-// A head is valid as the value of a property notification and nowhere else in it. In an item
-// before the value it is a malformed notification, which closes the connection; in the value
-// of an event, or inside the value of a property, it is a value that cannot be decoded, which
-// is dropped (see TestANotificationWhoseValueCannotBeDecodedIsDropped).
+// A head is valid as the value of a property notification and nowhere else in it. Anywhere
+// else, in an item before the value, in the value of an event or inside the value of a
+// property, it is a value that cannot be decoded: the notification is dropped and the
+// connection stays open (docs/tensor-arguments.md, "Where a head is valid"; see
+// TestANotificationWhoseValueCannotBeDecodedIsDropped).
 func TestAHeadOutsideTheStateOfAPropertyIsNeverTaken(t *testing.T) {
 	head, _ := data.NewTensorHead(data.TruFloat32, 4, 2)
 	now := time.Now().UTC()
@@ -1303,7 +1307,13 @@ func TestAHeadOutsideTheStateOfAPropertyIsNeverTaken(t *testing.T) {
 		}, false},
 		"as the offset of a region": {func(peer *scriptedPeer) {
 			peer.notify(packet.PropertyRegionModified, scriptedID, scriptedGeneration, uint64(11), now, uint16(0), uint64(10), head, rowOf(1, 1))
-		}, true},
+		}, false},
+		"as the index of a member": {func(peer *scriptedPeer) {
+			peer.notify(packet.PropertyModified, scriptedID, scriptedGeneration, uint64(11), now, head, rowOf(1, 1))
+		}, false},
+		"as the resource": {func(peer *scriptedPeer) {
+			peer.notify(packet.EventOccurred, head, scriptedGeneration, uint64(11), now, uint16(0), "x")
+		}, false},
 		"inside the value of a property": {func(peer *scriptedPeer) {
 			peer.notify(packet.PropertyModified, scriptedID, scriptedGeneration, uint64(11), now, uint16(0), []any{head})
 		}, false},

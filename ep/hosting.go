@@ -61,7 +61,7 @@ var hostedHandlers = map[uint8]struct {
 	packet.GetResourceIDByLink: {(*hostedSession).resourceIDByLink, false},
 	packet.TypeDefByID:         {(*hostedSession).typeDefByID, false},
 	packet.TypeDefByResourceID: {(*hostedSession).typeDefByResourceID, false},
-	packet.InvokeFunction:      {(*hostedSession).invoke, true},
+	packet.InvokeFunction:      {nil, true}, // invoke, which takes the lease session (see run)
 	packet.StaticCall:          {(*hostedSession).staticCall, true},
 	packet.SetProperty:         {(*hostedSession).setProperty, false},
 	packet.SetPropertyRegion:   {(*hostedSession).setPropertyRegion, false},
@@ -77,6 +77,16 @@ func (h *hostedSession) handles(action uint8) bool {
 
 func (h *hostedSession) run(action uint8, callbackID uint32, tdu *data.ParsedTdu) {
 	entry := hostedHandlers[action]
+	fn := entry.fn
+	if action == packet.InvokeFunction {
+		// A call captures the lease session it arrived on, here on the goroutine that reads: its
+		// ids mean nothing in another (docs/tensor-arguments.md, "Failure, timeout and connection
+		// loss").
+		session := h.conn.leases.sessionToken()
+		fn = func(h *hostedSession, callbackID uint32, tdu *data.ParsedTdu) error {
+			return h.invoke(callbackID, tdu, session)
+		}
+	}
 	exec := func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -84,7 +94,7 @@ func (h *hostedSession) run(action uint8, callbackID uint32, tdu *data.ParsedTdu
 				_ = h.conn.SendError(core.Exception, callbackID, core.RuntimeException, fmt.Sprint(r))
 			}
 		}()
-		if err := entry.fn(h, callbackID, tdu); err != nil {
+		if err := fn(h, callbackID, tdu); err != nil {
 			h.answerError(callbackID, err)
 		}
 	}
@@ -104,6 +114,9 @@ func (h *hostedSession) answerError(callbackID uint32, err error) {
 		_ = h.conn.SendError(r.kind, callbackID, r.code, r.message)
 	case errors.As(err, &e):
 		_ = h.conn.SendError(e.Type, callbackID, e.Code, e.Message)
+	case errors.Is(err, data.ErrLimit):
+		// An inline value above this side's limits (docs/tensor-arguments.md, "Exception codes").
+		_ = h.conn.SendError(core.Management, callbackID, core.ParserLimitExceeded, err.Error())
 	case errors.Is(err, data.ErrParse):
 		_ = h.conn.SendError(core.Management, callbackID, core.ParseError, err.Error())
 	default:
@@ -328,7 +341,7 @@ func (h *hostedSession) watch(id uint32, instance *resource.Instance) {
 				return
 			}
 		}
-		h.notify(packet.EventOccurred, id, o.Cursor, o.RecordedAt, o.Index, o.Value)
+		h.notifyEvent(id, o.Cursor, o.RecordedAt, o.Index, o.Value)
 	})
 	h.mu.Lock()
 	h.attached[id] = func() { stopProperty(); stopEvent() }
@@ -352,11 +365,16 @@ func regionValues(baseAge uint64, region data.TensorRegion) []any {
 	return []any{baseAge, offset, region.Value}
 }
 
-func (h *hostedSession) notify(action uint8, id uint32, cursor resource.Cursor, at time.Time, index int, values ...any) {
-	if err := h.conn.SendNotification(action, notificationValues(id, cursor, at, index, values...)...); err != nil {
-		// A value this peer cannot be sent must not stop the others from being told.
-		log.Printf("esiur: could not send a notification of resource %d: %v", id, err)
+// notifyEvent sends an EventOccurred. An event that cannot be composed or sent for this peer, such
+// as one whose argument the peer's limits refuse, is skipped for this connection, logged and
+// counted (docs/tensor-arguments.md, "Events and stream items"); the other subscribers still
+// receive it, and nothing reaches the code that raised it.
+func (h *hostedSession) notifyEvent(id uint32, cursor resource.Cursor, at time.Time, index int, value any) {
+	if err := h.conn.SendNotification(packet.EventOccurred, notificationValues(id, cursor, at, index, value)...); err != nil {
+		h.conn.refuseEvent(id, index, err)
+		return
 	}
+	h.conn.sentEvents.Add(1)
 }
 
 func (h *hostedSession) detach(callbackID uint32, tdu *data.ParsedTdu) error {
@@ -445,17 +463,17 @@ func (h *hostedSession) typeDefByResourceID(callbackID uint32, tdu *data.ParsedT
 
 // ---- calls and writes ---------------------------------------------------------------------
 
-func (h *hostedSession) arguments(ctx context.Context, raw any) ([]any, error) {
-	if raw == nil {
-		return nil, nil
+// callValue reads the value of a call request (docs/tensor-arguments.md, "Call requests"): its
+// target, its arguments in either form, with a *data.LeaseRef where a head is, and its Leases.
+func (h *hostedSession) callValue(action uint8, tdu *data.ParsedTdu) (*data.CallRequestRead, error) {
+	targets, _ := packet.CallTargetCount(action)
+	if tdu == nil {
+		return nil, refuse(core.ParseError, "%s", data.LeaseErrors.CallItems(0, targets+2))
 	}
-	list, ok := raw.([]any)
-	if !ok {
-		list = asList(raw)
-		if list == nil {
-			return nil, refuse(core.ParseError, "The arguments must be a list.")
-		}
-	}
+	return h.conn.Parser().ParseCallValue(tdu.Data, tdu.TduOffset, targets, h.conn.peerLeaseParity())
+}
+
+func (h *hostedSession) arguments(ctx context.Context, list []any) ([]any, error) {
 	out := make([]any, len(list))
 	for i, item := range list {
 		m, err := h.materialize(ctx, item)
@@ -467,16 +485,19 @@ func (h *hostedSession) arguments(ctx context.Context, raw any) ([]any, error) {
 	return out, nil
 }
 
-func (h *hostedSession) invoke(callbackID uint32, tdu *data.ParsedTdu) error {
-	values, err := h.values(tdu, 2)
+// invoke runs a function of a resource for the peer (docs/tensor-arguments.md, "Node"): the target
+// and the managers first, then the arguments are bound (leased ones checked, admitted and loaded),
+// the function runs and its result is answered under the head rule.
+func (h *hostedSession) invoke(callbackID uint32, tdu *data.ParsedTdu, session *leaseSession) error {
+	read, err := h.callValue(packet.InvokeFunction, tdu)
 	if err != nil {
 		return err
 	}
-	r, instance, err := h.resource(values[0])
+	r, instance, err := h.resource(read.Target[0])
 	if err != nil {
 		return err
 	}
-	position, err := integer(values[1], "function index")
+	position, err := integer(read.Target[1], "function index")
 	if err != nil {
 		return err
 	}
@@ -488,35 +509,44 @@ func (h *hostedSession) invoke(callbackID uint32, tdu *data.ParsedTdu) error {
 	if err := h.permit(r, security.ActionExecute, member, core.InvokeDenied); err != nil {
 		return err
 	}
-	var raw any
-	if len(values) > 2 {
-		raw = values[2]
-	}
 	ctx := withConnection(context.Background(), h.conn)
-	args, err := h.arguments(ctx, raw)
+	call := h.bindCall(ctx, callbackID, function, read, session)
+	if call == nil {
+		return nil // answered, or dropped with its session
+	}
+	// The call ends with its reply, however the function returns: a panic in it, answered by
+	// run, still gives back the admission, the argument handles and the returns to owner it named.
+	// call.end runs once; the paths below may end it earlier.
+	defer call.end()
+	args, err := h.arguments(ctx, call.args)
 	if err != nil {
+		call.end()
 		return err
 	}
 	result, err := function.Call(ctx, r, args)
 	if err != nil {
+		if !h.conn.leases.isSession(session) {
+			return nil
+		}
 		var e *core.Error
 		if errors.As(err, &e) {
 			return h.conn.SendError(e.Type, callbackID, e.Code, e.Message)
 		}
 		return h.conn.SendError(core.Exception, callbackID, core.RuntimeException, err.Error())
 	}
-	if function.HasResult {
-		return h.conn.SendReply(packet.ReplyCompleted, callbackID, result)
+	if !function.HasResult {
+		result = nil
 	}
-	return h.conn.SendReply(packet.ReplyCompleted, callbackID, nil)
+	h.sendCallResult(ctx, callbackID, result, call)
+	return nil
 }
 
 func (h *hostedSession) staticCall(callbackID uint32, tdu *data.ParsedTdu) error {
-	values, err := h.values(tdu, 2)
+	read, err := h.callValue(packet.StaticCall, tdu)
 	if err != nil {
 		return err
 	}
-	if _, err := integer(values[0], "type id"); err != nil {
+	if _, err := integer(read.Target[0], "type id"); err != nil {
 		return err
 	}
 	// Go resources export no static functions yet.

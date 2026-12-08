@@ -69,6 +69,12 @@ const (
 	// RevisionConflict refuses a conditional region write whose base is not the age of the
 	// property.
 	RevisionConflict
+	// LeaseNotFound refuses a lease read whose id is not a live lease on the connection
+	// (docs/tensor-arguments.md).
+	LeaseNotFound
+	// TransferFailed is a leased value that could not be read: a read failed, the lease ended,
+	// a wrong age, an unknown return-to-owner id.
+	TransferFailed
 )
 
 var codeNames = [...]string{
@@ -83,7 +89,7 @@ var codeNames = [...]string{
 	"AlreadyUnsubscribed", "NotSubscribable", "ParseError", "Timeout", "NotSupported",
 	"NotImplemented", "NotAllowed", "RateLimitExceeded", "ParserLimitExceeded",
 	"AttachmentLimitExceeded", "AlreadyAttached", "ConnectionLimitExceeded", "CursorExpired",
-	"RevisionConflict",
+	"RevisionConflict", "LeaseNotFound", "TransferFailed",
 }
 
 func (c ExceptionCode) String() string {

@@ -154,6 +154,8 @@ func NewZeroTensor(element TruIdentifier, shape []int) (AnyTensor, error) {
 		return &Tensor[int16]{sizes, make([]int16, count)}, nil
 	case TruFloat16:
 		return &Tensor[Float16]{sizes, make([]Float16, count)}, nil
+	case TruBFloat16:
+		return &Tensor[BFloat16]{sizes, make([]BFloat16, count)}, nil
 	case TruUInt32:
 		return &Tensor[uint32]{sizes, make([]uint32, count)}, nil
 	case TruInt32:
@@ -239,7 +241,8 @@ func (p *Parser) DecodeListWithState(tdu *ParsedTdu, stateAt int) (any, error) {
 // items before the value are the ones every version reads the same way, so one that cannot be
 // decoded is an error. The value is whatever the sender's version can send: when it cannot be
 // decoded the items before it are returned with valueErr saying why, for the receiver to drop
-// the notification and keep the connection. Items after the value belong to a later version;
+// the notification and keep the connection; so is a head before the value, which is never
+// valid there. Items after the value belong to a later version;
 // they are not decoded. withState reads the value as the state of a property, where a tensor
 // head is valid.
 func (p *Parser) DecodeNotificationList(tdu *ParsedTdu, valueAt int, withState bool) (items []any, valueErr, err error) {
@@ -269,7 +272,9 @@ func (p *Parser) DecodeNotificationList(tdu *ParsedTdu, valueAt int, withState b
 			v, err = p.decode(current, 1)
 		}
 		if err != nil {
-			if isValue {
+			// A head before the value is a value that cannot be decoded too: the notification is
+			// dropped, never a reason to close (docs/tensor-arguments.md, "Where a head is valid").
+			if _, isHead, _ := ReadTensorHead(current); isValue || isHead {
 				return items, err, nil
 			}
 			return nil, nil, err
@@ -302,9 +307,38 @@ func PlanTensorChunks(shape []int, elementSize int, maximumBytes int64) []Tensor
 
 // PlanBoxChunks cuts the box of size at offset into chunks, as PlanTensorChunks does for a whole
 // tensor. The box is cut along its first dimension into slabs of whole rows; a single row that
-// is still too large is cut along the next dimension, and so on.
+// is still too large is cut along the next dimension, and so on. It is the chunks of
+// NewBoxChunks, collected.
 func PlanBoxChunks(offset, size []int, elementSize int, maximumBytes int64) []TensorBox {
 	chunks := []TensorBox{}
+	for it := NewBoxChunks(offset, size, elementSize, maximumBytes); ; {
+		chunk, ok := it.Next()
+		if !ok {
+			return chunks
+		}
+		chunks = append(chunks, chunk)
+	}
+}
+
+// BoxChunks gives the chunks of PlanBoxChunks one at a time, in the same order, cutting each only
+// when it is asked for: a reader that sends chunks as its window frees holds none of the chunks
+// it has not reached, however many there are. Its state is one index per dimension.
+type BoxChunks struct {
+	offset, size []int
+	// dimension is the dimension cut into slabs of rows: the dimensions before it are walked one
+	// index at a time and those after it are whole. It is the rank when the box is one chunk.
+	dimension int
+	rows      int
+	// at is where the next chunk is, relative to offset: an index in each dimension before
+	// dimension, and the start of the next slab in dimension.
+	at    []int
+	ended bool
+}
+
+// NewBoxChunks starts the chunks of the box of size at offset, as PlanBoxChunks cuts it. A box
+// of a negative or zero extent, or a mismatched rank or element size, has no chunks.
+func NewBoxChunks(offset, size []int, elementSize int, maximumBytes int64) *BoxChunks {
+	chunks := &BoxChunks{ended: true}
 	if len(offset) != len(size) || elementSize <= 0 {
 		return chunks
 	}
@@ -317,46 +351,72 @@ func PlanBoxChunks(offset, size []int, elementSize int, maximumBytes int64) []Te
 	if maximumElements < 1 {
 		maximumElements = 1
 	}
-	splitBox(append([]int{}, offset...), append([]int{}, size...), 0, maximumElements, &chunks)
-	return chunks
-}
-
-func splitBox(offset, size []int, dimension int, maximumElements int64, chunks *[]TensorBox) {
-	add := func() {
-		*chunks = append(*chunks, TensorBox{append([]int{}, offset...), append([]int{}, size...)})
-	}
+	chunks.offset = append([]int{}, offset...)
+	chunks.size = append([]int{}, size...)
+	chunks.ended = false
+	chunks.dimension = len(size)
 	elements := int64(1)
 	for _, extent := range size {
 		elements *= int64(extent)
 	}
-	if elements <= maximumElements || dimension == len(size) {
-		add()
-		return
-	}
-	row := int64(1)
-	for _, extent := range size[dimension+1:] {
-		row *= int64(extent)
-	}
-	start, extentHere := offset[dimension], size[dimension]
-	if row <= maximumElements {
-		rows := extentHere
-		if maximumElements/row < int64(extentHere) {
-			rows = int(maximumElements / row)
-		}
-		for done := 0; done < extentHere; done += rows {
-			offset[dimension] = start + done
-			size[dimension] = rows
-			if extentHere-done < rows {
-				size[dimension] = extentHere - done
+	if elements > maximumElements {
+		// The first dimension whose rows fit is cut into slabs; every dimension before it is
+		// walked one row at a time. The last dimension's rows are single elements, which fit.
+		for dimension := range size {
+			row := int64(1)
+			for _, extent := range size[dimension+1:] {
+				row *= int64(extent)
 			}
-			add()
-		}
-	} else {
-		size[dimension] = 1
-		for k := 0; k < extentHere; k++ {
-			offset[dimension] = start + k
-			splitBox(offset, size, dimension+1, maximumElements, chunks)
+			if row <= maximumElements {
+				chunks.dimension = dimension
+				chunks.rows = size[dimension]
+				if maximumElements/row < int64(size[dimension]) {
+					chunks.rows = int(maximumElements / row)
+				}
+				chunks.at = make([]int, dimension+1)
+				break
+			}
 		}
 	}
-	offset[dimension], size[dimension] = start, extentHere
+	return chunks
 }
+
+// Next cuts the next chunk; false once every chunk has been given.
+func (b *BoxChunks) Next() (TensorBox, bool) {
+	if b == nil || b.ended {
+		return TensorBox{}, false
+	}
+	offset := append([]int{}, b.offset...)
+	size := append([]int{}, b.size...)
+	d := b.dimension
+	if d == len(b.size) {
+		b.ended = true
+		return TensorBox{Offset: offset, Size: size}, true
+	}
+	for k := 0; k < d; k++ {
+		offset[k] += b.at[k]
+		size[k] = 1
+	}
+	start := b.at[d]
+	offset[d] += start
+	size[d] = b.rows
+	if b.size[d]-start < b.rows {
+		size[d] = b.size[d] - start
+	}
+	b.at[d] += b.rows
+	if b.at[d] >= b.size[d] {
+		b.at[d] = 0
+		k := d - 1
+		for ; k >= 0; k-- {
+			if b.at[k]++; b.at[k] < b.size[k] {
+				break
+			}
+			b.at[k] = 0
+		}
+		b.ended = k < 0
+	}
+	return TensorBox{Offset: offset, Size: size}, true
+}
+
+// Done is true when Next has no chunk left to give.
+func (b *BoxChunks) Done() bool { return b == nil || b.ended }

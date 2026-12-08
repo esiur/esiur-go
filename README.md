@@ -34,7 +34,7 @@ go get github.com/esiur/esiur-go
 | Remote resources (`ep.RemoteResource`): attach/get, TypeDef fetching, property snapshots and notifications, calls, writes, ref-counted event subscriptions, resource references (including cycles) | Done. Not yet: streaming functions, historical replay, reattach, TypeDef sync, records/enums from a peer's TypeDefs |
 | Hosting (`resource`): `Base`, `Property[T]`, `Event[T]`, exported methods, `Instance`, `Warehouse`, `MemoryStore`, permissions managers | Done. Not yet: static functions, historical members, persistent stores |
 | Server-side handlers: attach, detach, link lookup, TypeDef by id / by resource, invoke, set property, subscribe, unsubscribe | Done. Answered `NotImplemented`: reattach, TypeDef sync, query, create/delete/move, streams, journal |
-| Tensors: `data.Tensor[E]`, `data.TensorType`, `data.T.Tensor`, Float16 elements, packed lists of `float32`/`float64`, declared shapes checked on properties, arguments, events and return values | Done, checked against the shared `tensor-v1.json` vectors and a live esiur-ts peer. Not yet: casting a slice to a declared tensor, the JSON form |
+| Tensors: `data.Tensor[E]`, `data.TensorType`, `data.T.Tensor`, Float16 and BFloat16 elements, packed lists of `float32`/`float64`, declared shapes checked on properties, arguments, events and return values, arguments and return values above the limits leased (`ep.TensorLease`) | Done, checked against the shared `tensor-v1.json` vectors and a live esiur-ts peer. Not yet: casting a slice to a declared tensor, the JSON form |
 | Region updates: `Instance.ModifiedRegion`, `resource.RegionStore`, `PropertyRegionModified` on both sides | Done, both directions against esiur-ts. A proxy that misses an update detaches and attaches again (no reattach yet). No journal, so regions are not recorded |
 | Protocol version 2 and 16-bit member indexes | Done. A peer that states another version, or none, is refused in the handshake |
 | Transports: WebSocket (subprotocol `EP`, via `github.com/coder/websocket`) and TCP, client and server | Done. HTTP long-poll not started |
@@ -56,7 +56,7 @@ The Go type of a value picks its wire type, the way esiur-dotnet does:
 | `data.UUID`, `data.Decimal`, `data.Int128`, `data.UInt128`, `data.Char16` | UUID, Decimal128, Int128, UInt128, Char16 |
 | `[]any`, `data.Map` | List, Map (self-describing; `Map` keeps order) |
 | `[]T`, `map[K]V` | TypedList\<T\>, TypedMap\<K,V\> (keys sorted); `[]float32` and `[]float64` are one packed block of little-endian elements |
-| `*data.Tensor[E]` (`Shape []int`, `Data []E`) | Tensor: a descriptor, then the raw little-endian elements. Decodes to the `*data.Tensor[E]` of its element type, `E` being `bool`, an integer of 8 to 64 bits, `float32`, `float64` or `data.Float16` |
+| `*data.Tensor[E]` (`Shape []int`, `Data []E`) | Tensor: a descriptor, then the raw little-endian elements. Decodes to the `*data.Tensor[E]` of its element type, `E` being `bool`, an integer of 8 to 64 bits, `float32`, `float64`, `data.Float16` or `data.BFloat16` |
 | `data.TypedList`, `data.TypedMap`, `data.TypedTuple` | typed values with explicit Trus (`data.T.I32`, `data.T.List(...)`) |
 | `data.Tru`, `*data.TypeDefInfo` | TRU, TypeDef |
 | registered struct / named integer | record / enum (`TypeRegistry.RegisterRecord`, `RegisterEnum`) |
@@ -132,6 +132,33 @@ On a proxy, a region update is written into the tensor the proxy holds, so the e
 tensor read from `RemoteResource.Get` can change while you look at them: read them inside
 `RemoteResource.View`, or `Copy` the tensor. A proxy that missed an update notices on the next
 region update, detaches and attaches again, and then holds the current tensor.
+
+### Leased arguments and results
+
+A tensor argument or return value above the peer's limits (4 MiB by default) travels as a head and
+is read by the receiver in chunks (`docs/tensor-arguments.md` of esiur-dotnet). By default nothing
+changes in your code: a method receives its arguments loaded, and a caller receives the result
+loaded. To read only part of a large tensor, take the handle:
+
+```go
+// FirstRow takes the handle instead of the loaded tensor and reads one row from the caller.
+func (e *Encoder) FirstRow(ctx context.Context, batch *ep.TensorLease[float32]) (*data.Tensor[float32], error) {
+	return batch.Region(ctx, []int{0, 0}, []int{1, 768})
+}
+
+result, err := model.InvokeLeased(ctx, "encode", images) // a handle where the result was leased
+if handle, ok := result.(*ep.TensorLease[float32]); ok {
+	defer handle.Release() // ends the lease on the node
+	top, err := handle.Region(ctx, []int{0, 0}, []int{16, 768})
+}
+```
+
+`Load(ctx, progress)` reads a whole handle. A node loads at most `MaximumArgumentLoad` (256 MiB)
+of leased arguments per connection and a caller `MaximumResultLoad` (256 MiB) per result
+(`ep.LeaseConfig` in `ep.Config`); `Signature.MaximumBytes` bounds one argument, refused before any
+read. A handle belongs to the session it came from, and a result handle that is never released
+ends after `LeaseIdleTimeout` (60 s) on the node. Events are not leased: an event whose argument a
+subscriber's limits refuse is skipped for that subscriber (`Connection.OnEventRefused`).
 
 ## Using remote resources
 

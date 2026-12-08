@@ -146,7 +146,7 @@ func TestFeaturesTravelInTheHandshake(t *testing.T) {
 
 func TestAReplyCodeThisLibraryDoesNotKnowFailsTheRequest(t *testing.T) {
 	peer, r := scripted(t)
-	for _, action := range []uint8{0x03, 0x06, 0x07, 0x0B, 0x1F} {
+	for _, action := range []uint8{0x06, 0x07, 0x0B, 0x1F} {
 		done := make(chan error, 1)
 		go func() {
 			_, err := peer.c.Request(context.Background(), packet.Query, "sys")
@@ -354,6 +354,7 @@ func TestEveryRequestIsAnswered(t *testing.T) {
 		packet.SetProperty:         {{}, {int64(id)}, {int64(id), uint16(1)}, {"x", uint16(1), "v"}, {int64(id), "x", "v"}},
 		packet.SetPropertyRegion:   {{}, {int64(id), uint16(1), nil, []uint32{0}}, {"x", uint16(1), nil, []uint32{0}, "v"}},
 		packet.GetPropertyRegion:   {{}, {int64(id), uint16(1), []uint32{0}}, {"x", uint16(1), []uint32{0}, []uint32{1}}},
+		packet.GetLeaseRegion:      {{}, {"x"}, {uint32(1), []uint32{0}}, {uint32(1), "x", []uint32{1}}},
 		packet.Subscribe:           {{}, {int64(id)}, {"x", uint16(0)}, {int64(id), "x"}},
 		packet.Unsubscribe:         {{}, {int64(id)}, {"x", uint16(0)}, {int64(id), "x"}},
 		packet.KeepAlive:           {{}, {time.Now().UTC()}, {"x", uint32(0)}, {time.Now().UTC(), "x"}, {time.Now().UTC(), int8(-1)}},

@@ -24,6 +24,8 @@ const (
 	SetPropertyRegion uint8 = 0x05
 	// GetPropertyRegion reads a part of a tensor property.
 	GetPropertyRegion uint8 = 0x06
+	// GetLeaseRegion reads a part of a leased tensor (docs/tensor-arguments.md).
+	GetLeaseRegion uint8 = 0x07
 	// Inquire
 	TypeDefIDsByNames   uint8 = 0x08 // request: list of names, reply: list of ids
 	TypeDefByID         uint8 = 0x09
@@ -57,6 +59,8 @@ const (
 	ReplyCompleted  uint8 = 0x0
 	ReplyPropagated uint8 = 0x1
 	ReplyStream     uint8 = 0x2
+	// ReplyLeased ends a call whose result holds a leased tensor (docs/tensor-arguments.md).
+	ReplyLeased uint8 = 0x3
 	// Error
 	ReplyPermissionError uint8 = 0x4
 	ReplyExecutionError  uint8 = 0x5
@@ -76,6 +80,8 @@ const (
 	ResourceReassigned     uint8 = 0x9
 	ResourceMoved          uint8 = 0xA
 	SystemFailure          uint8 = 0xB
+	// LeaseEnded names leases that end, and why (docs/tensor-arguments.md).
+	LeaseEnded uint8 = 0xC
 )
 
 // AuthCommand is the top two bits of an authentication packet header.
@@ -171,3 +177,27 @@ const (
 	EncryptWithSessionKey           EncryptionMode = 1
 	EncryptWithSessionKeyAndAddress EncryptionMode = 2
 )
+
+// CallTargetCount is the number of items before Arguments in the value of a call request
+// (docs/tensor-arguments.md, "Call requests"): ResourceId and Index of InvokeFunction, TypeId
+// and Index of StaticCall, Name of ProcedureCall. It is false for every other request, and for
+// IndirectCall, which no library reads.
+func CallTargetCount(action uint8) (int, bool) {
+	switch action {
+	case InvokeFunction, StaticCall:
+		return 2, true
+	case ProcedureCall:
+		return 1, true
+	}
+	return 0, false
+}
+
+// IsLeasedAnswerable reports whether ReplyLeased may answer the request: a call
+// (docs/tensor-arguments.md, "Reply: Leased"). A Leased reply to anything else fails it.
+func IsLeasedAnswerable(action uint8) bool {
+	switch action {
+	case InvokeFunction, StaticCall, ProcedureCall, IndirectCall:
+		return true
+	}
+	return false
+}

@@ -84,6 +84,22 @@ func (m *Model) Wrong() *data.Tensor[float32] {
 	return data.MustTensor([]int{2, 3}, make([]float32, 6))
 }
 
+// Negate flips the sign bit of each BFloat16 element and leaves the other bits as they came.
+func (m *Model) Negate(input *data.Tensor[data.BFloat16]) *data.Tensor[data.BFloat16] {
+	out := input.Copy()
+	for i := range out.Data {
+		out.Data[i] ^= 0x8000
+	}
+	return out
+}
+
+// bfloat16Bits and negatedBits are what Negate is given and gives back: 1, a NaN with a payload,
+// infinity, -0 and the smallest subnormal, the bits of each unchanged but the sign.
+var (
+	bfloat16Bits = []data.BFloat16{0x3F80, 0x7FC5, 0x7F80, 0x8000, 0x0001}
+	negatedBits  = []data.BFloat16{0xBF80, 0xFFC5, 0xFF80, 0x0000, 0x8001}
+)
+
 func (m *Model) FireSample(count int32) {
 	values := make([]int16, count)
 	for i := range values {
@@ -147,7 +163,7 @@ func TestTensorNotificationsMatchTheSharedVectors(t *testing.T) {
 		} `json:"notifications"`
 	}
 	must(t, json.Unmarshal(raw, &fixture))
-	if len(fixture.Notifications) != 34 {
+	if len(fixture.Notifications) != 36 {
 		t.Fatalf("%d notifications", len(fixture.Notifications))
 	}
 	for _, e := range fixture.Notifications {
@@ -609,6 +625,18 @@ func TestGoClientUsesTheTensorsOfAnEsiurTsServer(t *testing.T) {
 		!strings.Contains(err.Error(), "cannot hold Tensor<Float64>[1]") {
 		t.Fatalf("%v", err)
 	}
+
+	// BFloat16 bit patterns travel unchanged in both directions.
+	negated, err := model.Invoke(ctx, "negate", data.MustTensor([]int{5}, bfloat16Bits))
+	must(t, err)
+	if values, ok := data.TensorData[data.BFloat16](negated); !ok || !reflect.DeepEqual(values, negatedBits) ||
+		data.AsTensor(negated).String() != "Tensor<BFloat16>[5]" {
+		t.Fatalf("negated %v", negated)
+	}
+	if _, err := model.Invoke(ctx, "negate", data.MustTensor([]int{1}, []uint16{0x3F80})); !errors.As(err, &refused) ||
+		!strings.Contains(err.Error(), "cannot hold Tensor<UInt16>[1]") {
+		t.Fatalf("%v", err)
+	}
 }
 
 func TestACopyThatMissedAnUpdateIsFetchedWholeFromAnEsiurTsServer(t *testing.T) {
@@ -673,6 +701,11 @@ func TestEsiurTsClientUsesTheTensorsOfAGoServer(t *testing.T) {
 		t.Errorf("badShape = %v", report["badShape"])
 	}
 	check("levels", numbers(1.5, 2.5))
+	negated := make([]float64, len(negatedBits))
+	for i, bits := range negatedBits {
+		negated[i] = float64(bits)
+	}
+	check("negated", map[string]any{"shape": numbers(5), "values": numbers(negated...), "type": "Tensor<BFloat16>[5]"})
 
 	// Regions this server publishes on its own.
 	must(t, model.FillRow(0, -2))

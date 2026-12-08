@@ -42,6 +42,11 @@ type Warehouse struct {
 	auth        map[string]security.AuthProvider
 	encryption  map[string]security.EncryptionProvider
 	encOrder    []string
+
+	// The result leases of every connection of the process (see MaximumLeasedBytes).
+	leaseMu            sync.Mutex
+	maximumLeasedBytes int64
+	leasedBytes        int64
 }
 
 // NewWarehouse returns an empty warehouse; registry may be nil.
@@ -217,6 +222,55 @@ func (w *Warehouse) Stores() []Store {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return append([]Store(nil), w.stores...)
+}
+
+// MaximumLeasedBytes bounds the bytes of the result leases held by every connection that serves
+// this warehouse together (docs/tensor-arguments.md, "Limits and memory bounds"). 0, the
+// default, is no bound: each connection keeps its own MaximumLeasedBytes.
+func (w *Warehouse) MaximumLeasedBytes() int64 {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	return w.maximumLeasedBytes
+}
+
+// SetMaximumLeasedBytes changes MaximumLeasedBytes for the leases created from here on; 0 is no
+// bound.
+func (w *Warehouse) SetMaximumLeasedBytes(bytes int64) {
+	if bytes < 0 {
+		bytes = 0
+	}
+	w.leaseMu.Lock()
+	w.maximumLeasedBytes = bytes
+	w.leaseMu.Unlock()
+}
+
+// LeasedBytes is the bytes of the result leases held by the connections of this warehouse.
+func (w *Warehouse) LeasedBytes() int64 {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	return w.leasedBytes
+}
+
+// ReserveLeasedBytes counts bytes of new result leases against MaximumLeasedBytes. It reserves
+// nothing and returns false when they would pass the bound.
+func (w *Warehouse) ReserveLeasedBytes(bytes int64) bool {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	if w.maximumLeasedBytes > 0 && w.leasedBytes+bytes > w.maximumLeasedBytes {
+		return false
+	}
+	w.leasedBytes += bytes
+	return true
+}
+
+// ReleaseLeasedBytes gives back bytes ReserveLeasedBytes counted, when their leases end.
+func (w *Warehouse) ReleaseLeasedBytes(bytes int64) {
+	w.leaseMu.Lock()
+	w.leasedBytes -= bytes
+	if w.leasedBytes < 0 {
+		w.leasedBytes = 0
+	}
+	w.leaseMu.Unlock()
 }
 
 // IsOpen reports whether Open ran.

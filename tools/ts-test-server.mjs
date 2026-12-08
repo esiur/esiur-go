@@ -2,7 +2,8 @@
 // with esbuild, serves two resources (sys/greeter, sys/other) that refer to each other and one with a
 // tensor property (sys/model), prints {"port": ..., "greeterId": ..., "otherId": ...} on one
 // line, and runs until stdin closes. sys/large has a tensor that is larger than the limits the
-// interop tests give a client, and takes region writes.
+// interop tests give a client, and takes region writes. sys/model also has functions that take
+// and return tensors above the limits, which are leased.
 // Usage: node tools/ts-test-server.mjs [path-to-esiur-ts] [options-json]
 // options: {inlineTensorLimit} (the EpServer option of that name).
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -95,6 +96,32 @@ class Model extends Resource {
   }
   @Export(t.tensor(t.i16, [null]), [t.i32]) count(length: number): Tensor {
     return new Tensor(t.i16, [length], Int16Array.from({ length }, (_, i) => i));
+  }
+  // Tensors above the limits as arguments and results (docs/tensor-arguments.md): a sum, a
+  // tensor whose element i is i, a weighted sum of three, one region read through a handle, and
+  // a handle returned to its owner.
+  @Export(t.f64, [t.tensor(t.f32)]) sum(input: Tensor): number {
+    let total = 0;
+    for (const v of input.data as Float32Array) total += v;
+    return total;
+  }
+  @Export(t.tensor(t.f32), [t.i32, t.i32]) make(rows: number, columns: number): Tensor {
+    return new Tensor(t.f32, [rows, columns], Float32Array.from({ length: rows * columns }, (_, i) => i));
+  }
+  @Export(t.f64, [t.tensor(t.f32), t.tensor(t.f32), t.tensor(t.f32)]) three(a: Tensor, b: Tensor, c: Tensor): number {
+    return this.sum(a) + 1000 * this.sum(b) + 1000000 * this.sum(c);
+  }
+  @Export(t.f64, [t.tensor(t.f32)], { arguments: [{ lease: true }] }) async corner(input: { getRegion(o: number[], s: number[]): PromiseLike<Tensor> }): Promise<number> {
+    const region = await input.getRegion([1, 1], [1, 2]);
+    const data = region.data as Float32Array;
+    return data[0] + data[1];
+  }
+  @Export(t.tensor(t.f32), [t.tensor(t.f32)], { arguments: [{ lease: true }] }) keep(input: unknown): unknown {
+    return input;
+  }
+  // Flips the sign bit of each BFloat16 element and leaves the other bits as they came.
+  @Export(t.tensor(t.bf16), [t.tensor(t.bf16)]) negate(input: Tensor): Tensor {
+    return new Tensor(t.bf16, input.shape, Uint16Array.from(input.data as Uint16Array, (v) => v ^ 0x8000));
   }
 }
 

@@ -41,6 +41,14 @@ type Composer struct {
 	Resources func(value any) (ResourceID, bool)
 	// NameOf, when set, writes TypeDef references as name hashes (signature mode).
 	NameOf NameOf
+	// PeerAllocationSize, when positive, is the peer's MaximumAllocationSize: a tensor whose
+	// elements are larger is refused with a limit error (ErrLimit) instead of being composed,
+	// since the peer would refuse it.
+	PeerAllocationSize int
+
+	// leases, while a call request or a Leased reply is composed, collects the ids of the heads
+	// written where a leased value may be (docs/tensor-arguments.md).
+	leases *leaseScope
 }
 
 // Compose encodes value as one self-describing TDU with no registry and no resource hook.
@@ -84,6 +92,9 @@ type ctdu struct {
 	identifier    byte
 	metadata      Tru
 	contentOffset int
+	// head is a tensor head: it is always written in full, never as TypeOfTarget or a
+	// TypeContinuation, and the item after it is not a continuation of it.
+	head bool
 }
 
 // matchType reports whether other allows this one to be written as a TypeContinuation.
@@ -109,12 +120,12 @@ func (c *Composer) truBytes(tru Tru) []byte {
 
 func (c *Composer) make(id byte, payload []byte, metadata Tru) *ctdu {
 	if TduClass(id>>6) == TduFixed {
-		return &ctdu{append([]byte{id}, payload...), id, nil, 1}
+		return &ctdu{append([]byte{id}, payload...), id, nil, 1, false}
 	}
 	if id != IDTyped {
 		out := appendFramedHeader(make([]byte, 0, len(payload)+9), id, len(payload))
 		h := len(out)
-		return &ctdu{append(out, payload...), id, nil, h}
+		return &ctdu{append(out, payload...), id, nil, h, false}
 	}
 	if metadata == nil {
 		fail("metadata must be provided for typed TDUs")
@@ -123,10 +134,12 @@ func (c *Composer) make(id byte, payload []byte, metadata Tru) *ctdu {
 	out := appendFramedHeader(make([]byte, 0, len(meta)+len(payload)+9), id, len(meta)+len(payload))
 	h := len(out) + len(meta)
 	out = append(append(out, meta...), payload...)
-	return &ctdu{out, id, metadata, h}
+	return &ctdu{out, id, metadata, h, false}
 }
 
-func fixed(id byte, payload []byte) *ctdu { return &ctdu{append([]byte{id}, payload...), id, nil, 1} }
+func fixed(id byte, payload []byte) *ctdu {
+	return &ctdu{append([]byte{id}, payload...), id, nil, 1, false}
+}
 
 func (c *Composer) asResource(value any) (ResourceID, bool) {
 	switch r := value.(type) {
@@ -183,6 +196,16 @@ func (c *Composer) tdu(value any, depth int) *ctdu {
 	if depth > DefaultMaximumValueDepth {
 		panic(composeError{limitErr("Value nesting is too deep.")})
 	}
+	if c.leases != nil {
+		return c.leased(value, depth)
+	}
+	if _, ok := value.(*LeaseRef); ok {
+		fail("A leased tensor is composed only as an argument of a call or as the value of a Leased reply.")
+	}
+	return c.value(value, depth)
+}
+
+func (c *Composer) value(value any, depth int) *ctdu {
 	switch v := value.(type) {
 	case nil:
 		return fixed(IDNull, nil)
@@ -205,13 +228,22 @@ func (c *Composer) tdu(value any, depth int) *ctdu {
 		if err := v.Validate(); err != nil {
 			panic(composeError{err})
 		}
+		if limit := c.PeerAllocationSize; limit > 0 {
+			if size := TensorByteLength(v); size > int64(limit) {
+				panic(composeError{limitErr("Composed tensor would allocate %d bytes at the peer, exceeding its advertised %d-byte limit.", size, limit)})
+			}
+		}
 		return c.make(IDTyped, v.Bytes(), v.Type())
 	case *TensorHead:
 		if v == nil {
 			return fixed(IDNull, nil)
 		}
-		// The descriptor of the tensor and no elements.
-		return c.make(IDTyped, nil, v.Type())
+		return composeHead(c, v)
+	case *LeasedRecord:
+		if v == nil {
+			return fixed(IDNull, nil)
+		}
+		return c.record(v.Definition, v.Values, depth)
 	case Tru:
 		return c.make(IDTru, c.truBytes(v), nil)
 	case *TypeDefInfo:
@@ -353,41 +385,74 @@ func (c *Composer) defined(value any, def *TypeDefinition, depth int) *ctdu {
 	if !rv.IsValid() {
 		return fixed(IDNull, nil)
 	}
-	var payload []byte
-	for _, prop := range def.Properties {
-		var item any
+	values := make([]any, len(def.Properties))
+	for i, prop := range def.Properties {
 		if prop.field != nil {
-			item = rv.FieldByIndex(prop.field).Interface()
+			values[i] = rv.FieldByIndex(prop.field).Interface()
 		} else if f, ok := fieldByWireName(rv.Type(), prop.Name); ok {
-			item = rv.FieldByIndex(f.Index).Interface()
+			values[i] = rv.FieldByIndex(f.Index).Interface()
 		} else {
 			fail("record %s has no field for property %s", def.Name, prop.Name)
 		}
-		t := c.tdu(item, depth+1)
-		if t.identifier == IDTyped && prop.ValueType != nil && t.metadata != nil && prop.ValueType.Match(t.metadata) {
+	}
+	return c.record(def, values, depth)
+}
+
+// record writes the values of a record's properties, in definition order. A value whose type
+// is the declared one is written as TypeOfTarget; a tensor head never is.
+func (c *Composer) record(def *TypeDefinition, values []any, depth int) *ctdu {
+	if def == nil || def.Kind != KindRecord {
+		fail("a leased record needs the definition of a record")
+	}
+	if len(values) != len(def.Properties) {
+		fail("record %s has %d properties; %d values were given", def.Name, len(def.Properties), len(values))
+	}
+	var payload []byte
+	for i, prop := range def.Properties {
+		t := c.tdu(values[i], depth+1)
+		if !t.head && t.identifier == IDTyped && prop.ValueType != nil && t.metadata != nil && prop.ValueType.Match(t.metadata) {
 			payload = append(payload, ComposeTdu(IDTypeOfTarget, t.content())...)
 		} else {
 			payload = append(payload, t.composed...)
 		}
 	}
-	return c.make(IDTyped, payload, metadata)
+	return c.make(IDTyped, payload, TruTypeDef{TypeID: def.ID})
 }
 
 // array writes a self-describing array. Consecutive Typed elements of one shape collapse their
 // metadata into a TypeContinuation, as esiur-ts and esiur-dotnet do.
 func (c *Composer) array(items []any, id byte, depth int) *ctdu {
+	composed := make([]*ctdu, len(items))
+	for i, item := range items {
+		composed[i] = c.tdu(item, depth+1)
+	}
+	return c.make(id, joinItems(composed, nil), nil)
+}
+
+// joinItems is the content of a container whose items are composed: an item whose type is the
+// declared one (nil for a container that declares none) is written as TypeOfTarget, one whose
+// type is that of the item before it as a TypeContinuation, and any other in full. A tensor head
+// is always written in full, and the item after it is not a continuation of it
+// (docs/tensor-arguments.md, "Where a head is valid").
+func joinItems(items []*ctdu, declared Tru) []byte {
 	var payload []byte
 	var previous *ctdu
-	for _, item := range items {
-		t := c.tdu(item, depth+1)
-		if previous != nil && t.matchType(previous) {
+	for _, t := range items {
+		switch {
+		case declared != nil && !t.head && t.identifier == IDTyped && t.metadata != nil && declared.Match(t.metadata):
+			// The element has exactly the declared type: its metadata is implied.
+			payload = append(payload, ComposeTdu(IDTypeOfTarget, t.content())...)
+		case previous != nil && !t.head && t.matchType(previous):
 			payload = append(payload, ComposeTdu(IDTypeContinuation, t.content())...)
-		} else {
+		default:
 			payload = append(payload, t.composed...)
 		}
 		previous = t
+		if t.head {
+			previous = nil
+		}
 	}
-	return c.make(id, payload, nil)
+	return payload
 }
 
 func gvwieCodec(id TruIdentifier) (GroupCodec, int, bool) {
@@ -483,22 +548,11 @@ func (c *Composer) typedArray(values reflect.Value, element Tru, depth int) []by
 		return packFloats(values, n, width)
 	}
 
-	var payload []byte
-	var previous *ctdu
+	items := make([]*ctdu, n)
 	for i := 0; i < n; i++ {
-		t := c.typedElement(values.Index(i).Interface(), element, depth)
-		switch {
-		case t.identifier == IDTyped && t.metadata != nil && element.Match(t.metadata):
-			// The element has exactly the declared type: its metadata is implied.
-			payload = append(payload, ComposeTdu(IDTypeOfTarget, t.content())...)
-		case previous != nil && t.matchType(previous):
-			payload = append(payload, ComposeTdu(IDTypeContinuation, t.content())...)
-		default:
-			payload = append(payload, t.composed...)
-		}
-		previous = t
+		items[i] = c.typedElement(values.Index(i).Interface(), element, depth)
 	}
-	return payload
+	return joinItems(items, element)
 }
 
 // packedFloatSize is the element width of a list that travels as one packed block: Float32 or
@@ -584,7 +638,8 @@ func (c *Composer) typedTuple(v TypedTuple, depth int) *ctdu {
 	var payload []byte
 	for i, target := range v.Types {
 		t := c.tdu(v.Values[i], depth+1)
-		if t.identifier == IDTyped && t.metadata != nil && target.Match(t.metadata) {
+		// A head is written in full, even where the declared element fixes every size.
+		if !t.head && t.identifier == IDTyped && t.metadata != nil && target.Match(t.metadata) {
 			payload = append(payload, ComposeTdu(IDTypeOfTarget, t.content())...)
 		} else {
 			payload = append(payload, t.composed...)
@@ -747,9 +802,9 @@ func composePlain(value any) *ctdu {
 		}
 		fail("integer exceeds the 64-bit range; convert it to Int128 or UInt128")
 	case ResourceLink:
-		return &ctdu{ComposeTdu(IDResourceLink, []byte(v)), IDResourceLink, nil, len(FramedHeader(IDResourceLink, len(v)))}
+		return &ctdu{ComposeTdu(IDResourceLink, []byte(v)), IDResourceLink, nil, len(FramedHeader(IDResourceLink, len(v))), false}
 	case string:
-		return &ctdu{ComposeTdu(IDString, []byte(v)), IDString, nil, len(FramedHeader(IDString, len(v)))}
+		return &ctdu{ComposeTdu(IDString, []byte(v)), IDString, nil, len(FramedHeader(IDString, len(v))), false}
 	case time.Time:
 		return fixed(IDDateTime, binary.LittleEndian.AppendUint64(nil, uint64(TimeToTicks(v))))
 	case UUID:

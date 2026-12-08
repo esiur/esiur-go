@@ -89,6 +89,142 @@ type Config struct {
 	// without its elements, whatever the peer allows. 0, the default, leaves the decision to
 	// the limits the peer advertises.
 	InlineTensorLimit int64
+	// LeaseConfig bounds the tensors above the limits that travel as arguments and return
+	// values, served by leases (docs/tensor-arguments.md).
+	LeaseConfig
+}
+
+// LeaseConfig holds the settings of tensors above the limits as arguments and return values
+// (docs/tensor-arguments.md, "Limits and memory bounds"). Each is local to the side that keeps
+// it and none is sent. In a Config, 0 means the default of the document and a negative value
+// means no bound (or, for a timeout, never); a connection reports and takes the values it
+// applies, where 0 is no bound or never (see Connection.LeaseSettings).
+type LeaseConfig struct {
+	// MaximumArgumentLoad (node) bounds the bytes of the leased arguments loaded for the calls
+	// in progress on a connection; 256 MiB by default.
+	MaximumArgumentLoad int64
+	// MaximumResultLoad (caller) bounds the bytes of the leased tensors of one result loaded by
+	// default; 256 MiB by default.
+	MaximumResultLoad int64
+	// MaximumLeasedBytes (owner) bounds the bytes of the result leases held for a connection;
+	// 256 MiB by default.
+	MaximumLeasedBytes int64
+	// MaximumLeases (owner) bounds the result leases held for a connection; 1024 by default.
+	MaximumLeases int
+	// LeaseIdleTimeout (owner) ends a result lease with no read and no call naming it for this
+	// long, with LeaseEnded Timeout; 60 seconds by default.
+	LeaseIdleTimeout time.Duration
+	// MaximumPendingLeaseReads (owner) bounds the lease reads of a connection waiting behind the
+	// sender guard; one more is answered RateLimitExceeded. 64 by default.
+	MaximumPendingLeaseReads int
+	// LeaseCopies (owner) copies a tensor when it is leased. Without it a leased tensor is
+	// served by reference and must not change while it is leased.
+	LeaseCopies bool
+	// LeaseReadWindow (holder) is the number of lease reads outstanding on a connection, shared
+	// by every load and handle read; 4 by default, and at least 1.
+	LeaseReadWindow int
+	// LeaseStallTimeout (holder) fails a lease read, or a call waiting for argument admission,
+	// with no progress for this long, with Timeout; 30 seconds by default.
+	LeaseStallTimeout time.Duration
+}
+
+// LeaseSettings are the lease settings a connection applies: 0 is no bound, or never for a
+// timeout, and LeaseReadWindow is at least 1.
+type LeaseSettings struct {
+	MaximumArgumentLoad      int64
+	MaximumResultLoad        int64
+	MaximumLeasedBytes       int64
+	MaximumLeases            int
+	LeaseIdleTimeout         time.Duration
+	MaximumPendingLeaseReads int
+	LeaseCopies              bool
+	LeaseReadWindow          int
+	LeaseStallTimeout        time.Duration
+}
+
+const (
+	// DefaultMaximumArgumentLoad is the default of LeaseConfig.MaximumArgumentLoad: 256 MiB.
+	DefaultMaximumArgumentLoad = 256 * 1024 * 1024
+	// DefaultMaximumResultLoad is the default of LeaseConfig.MaximumResultLoad: 256 MiB.
+	DefaultMaximumResultLoad = 256 * 1024 * 1024
+	// DefaultMaximumLeasedBytes is the default of LeaseConfig.MaximumLeasedBytes: 256 MiB.
+	DefaultMaximumLeasedBytes = 256 * 1024 * 1024
+	// DefaultMaximumLeases is the default of LeaseConfig.MaximumLeases.
+	DefaultMaximumLeases = 1024
+	// DefaultLeaseIdleTimeout is the default of LeaseConfig.LeaseIdleTimeout.
+	DefaultLeaseIdleTimeout = 60 * time.Second
+	// DefaultMaximumPendingLeaseReads is the default of LeaseConfig.MaximumPendingLeaseReads.
+	DefaultMaximumPendingLeaseReads = 64
+	// DefaultLeaseReadWindow is the default of LeaseConfig.LeaseReadWindow.
+	DefaultLeaseReadWindow = 4
+	// DefaultLeaseStallTimeout is the default of LeaseConfig.LeaseStallTimeout.
+	DefaultLeaseStallTimeout = 30 * time.Second
+)
+
+// DefaultLeaseSettings are the settings of docs/tensor-arguments.md, "Limits and memory bounds".
+func DefaultLeaseSettings() LeaseSettings {
+	return LeaseConfig{}.settings()
+}
+
+// settings resolves a configuration: 0 is the default, a negative value no bound.
+func (l LeaseConfig) settings() LeaseSettings {
+	bytes := func(value, fallback int64) int64 {
+		switch {
+		case value == 0:
+			return fallback
+		case value < 0:
+			return 0
+		}
+		return value
+	}
+	count := func(value, fallback int) int { return int(bytes(int64(value), int64(fallback))) }
+	duration := func(value, fallback time.Duration) time.Duration {
+		return time.Duration(bytes(int64(value), int64(fallback)))
+	}
+	window := l.LeaseReadWindow
+	if window <= 0 {
+		window = DefaultLeaseReadWindow
+	}
+	return LeaseSettings{
+		MaximumArgumentLoad:      bytes(l.MaximumArgumentLoad, DefaultMaximumArgumentLoad),
+		MaximumResultLoad:        bytes(l.MaximumResultLoad, DefaultMaximumResultLoad),
+		MaximumLeasedBytes:       bytes(l.MaximumLeasedBytes, DefaultMaximumLeasedBytes),
+		MaximumLeases:            count(l.MaximumLeases, DefaultMaximumLeases),
+		LeaseIdleTimeout:         duration(l.LeaseIdleTimeout, DefaultLeaseIdleTimeout),
+		MaximumPendingLeaseReads: count(l.MaximumPendingLeaseReads, DefaultMaximumPendingLeaseReads),
+		LeaseCopies:              l.LeaseCopies,
+		LeaseReadWindow:          window,
+		LeaseStallTimeout:        duration(l.LeaseStallTimeout, DefaultLeaseStallTimeout),
+	}
+}
+
+// normalized keeps settings within what they can mean: no negative bound, a window of at least 1.
+func (s LeaseSettings) normalized() LeaseSettings {
+	if s.MaximumArgumentLoad < 0 {
+		s.MaximumArgumentLoad = 0
+	}
+	if s.MaximumResultLoad < 0 {
+		s.MaximumResultLoad = 0
+	}
+	if s.MaximumLeasedBytes < 0 {
+		s.MaximumLeasedBytes = 0
+	}
+	if s.MaximumLeases < 0 {
+		s.MaximumLeases = 0
+	}
+	if s.LeaseIdleTimeout < 0 {
+		s.LeaseIdleTimeout = 0
+	}
+	if s.MaximumPendingLeaseReads < 0 {
+		s.MaximumPendingLeaseReads = 0
+	}
+	if s.LeaseReadWindow < 1 {
+		s.LeaseReadWindow = 1
+	}
+	if s.LeaseStallTimeout < 0 {
+		s.LeaseStallTimeout = 0
+	}
+	return s
 }
 
 const (

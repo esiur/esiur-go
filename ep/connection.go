@@ -45,6 +45,29 @@ type pending struct {
 	// ordered, when set, takes the final answer in place of done. It is called in the order of
 	// arrival with the property notifications of the connection (see Connection.inOrder).
 	ordered func(value any, err error)
+	// action is the request this pending entry answers.
+	action uint8
+	// callback, when set, takes the final answer in place of done, as soon as it is parsed, on
+	// the goroutine that reads the connection: a lease read (docs/tensor-arguments.md, "Holder:
+	// loading a lease"). It must not wait.
+	callback func(value any, err error)
+	// call is the call this request is, with its argument leases and pins
+	// (docs/tensor-arguments.md, "Caller"); nil for any other request.
+	call *callState
+	// streamed is set once a Stream reply said that the call streams (under the connection's mutex).
+	streamed bool
+}
+
+// settle hands a pending request its final answer.
+func (c *Connection) settle(p *pending, value any, err error) {
+	switch {
+	case p.ordered != nil:
+		c.inOrder(false, func() { p.ordered(value, err) })
+	case p.callback != nil:
+		p.callback(value, err)
+	default:
+		p.done <- reply{value: value, err: err}
+	}
 }
 
 // RequestHandler answers an inbound request this node does not answer itself. The reply is sent
@@ -103,6 +126,19 @@ type Connection struct {
 	maximumTensorSize int64
 	tensorChunkSize   int
 	tensorFetchWindow int
+	inlineTensorLimit int64
+	// The leases this side owns and holds on this connection, and the settings that bound them
+	// (docs/tensor-arguments.md).
+	leases        *leaseTables
+	leaseSettings LeaseSettings
+	// OnEventRefused is told of an event this connection was not sent because it could not be
+	// composed or sent for this peer, such as an argument above the peer's limits
+	// (docs/tensor-arguments.md, "Events and stream items"). The other subscribers still receive
+	// it, and nothing reaches the code that raised it. It runs on the goroutine that raised the
+	// event and must not wait.
+	OnEventRefused func(EventRefusal)
+	sentEvents     atomic.Uint64
+	refusedEvents  atomic.Uint64
 
 	closed    chan struct{}
 	callbacks *executor
@@ -156,6 +192,10 @@ func NewConnection(cfg Config) *Connection {
 	if protocol == "" {
 		protocol = security.PasswordProtocol
 	}
+	if cfg.Registry == nil && cfg.Warehouse != nil {
+		// The records of the warehouse's functions are what its peers send and are sent.
+		cfg.Registry = cfg.Warehouse.Registry
+	}
 	c := &Connection{
 		registry: cfg.Registry, warehouse: cfg.Warehouse, parser: parser, cfg: cfg,
 		requests: map[uint32]*pending{}, attached: map[uint32]*RemoteResource{},
@@ -169,8 +209,13 @@ func NewConnection(cfg Config) *Connection {
 		encProviders: map[string]security.EncryptionProvider{},
 		authTimeout:  timeout, domain: cfg.Domain,
 		maximumTensorSize: cfg.MaximumTensorSize, tensorChunkSize: cfg.TensorChunkSize,
-		tensorFetchWindow: cfg.TensorFetchWindow,
+		tensorFetchWindow: cfg.TensorFetchWindow, inlineTensorLimit: cfg.InlineTensorLimit,
+		leaseSettings: cfg.LeaseConfig.settings(),
 	}
+	if c.inlineTensorLimit < 0 {
+		c.inlineTensorLimit = 0
+	}
+	c.leases = newLeaseTables(c)
 	for _, p := range cfg.EncryptionProviders {
 		c.encProviders[p.Name()] = p
 		c.encOrder = append(c.encOrder, p.Name())
@@ -232,6 +277,10 @@ func (c *Connection) Assign(s Socket) {
 	c.mu.Unlock()
 	initiate := c.direction == dirInitiator && !c.authenticated.Load()
 	c.inMu.Unlock()
+	// The socket's write path sends the lease read replies the sender guard holds back.
+	if paced, ok := s.(pacedSocket); ok {
+		paced.setDrained(c.leases.kickDrain)
+	}
 	s.Start(c)
 	if initiate {
 		c.inMu.Lock()
@@ -433,6 +482,8 @@ func (c *Connection) NetworkClose(s Socket) {
 		return
 	}
 	c.isClosed = true
+	// The lease tables end first: the reads of the loads they fail leave the pending requests.
+	c.leases.closeLocked()
 	pendings := c.requests
 	c.requests = map[uint32]*pending{}
 	c.attached = map[uint32]*RemoteResource{}
@@ -447,6 +498,8 @@ func (c *Connection) NetworkClose(s Socket) {
 	for _, p := range pendings {
 		if p.ordered != nil {
 			p.ordered(nil, closedErr)
+		} else if p.callback != nil {
+			p.callback(nil, closedErr)
 		} else {
 			p.done <- reply{err: closedErr}
 		}
@@ -624,8 +677,21 @@ func (c *Connection) Send(message []byte) error {
 
 // Composer is how values are written to this peer.
 func (c *Connection) Composer() *data.Composer {
-	return &data.Composer{Types: c.registry, Resources: c.composeResource}
+	return &data.Composer{
+		Types: c.registry, Resources: c.composeResource,
+		// A tensor the peer would refuse to allocate is refused here, before it is sent.
+		PeerAllocationSize: c.RemoteLimit(packet.HeaderMaximumAllocationSize),
+	}
 }
+
+// ownLeaseParity is the low bit of the lease ids this side allocates: 0 when it opened the
+// connection, 1 when it accepted it (docs/tensor-arguments.md, "Lease ids").
+func (c *Connection) ownLeaseParity() uint32 {
+	return data.LeaseParity(c.direction == dirInitiator)
+}
+
+// peerLeaseParity is the low bit of the lease ids the peer allocates.
+func (c *Connection) peerLeaseParity() uint32 { return 1 - c.ownLeaseParity() }
 
 // Parser is how this connection decodes values.
 func (c *Connection) Parser() *data.Parser {
@@ -647,14 +713,35 @@ func (c *Connection) composeArgs(args []any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := c.ensurePeerPacket(tdu); err != nil {
+		return nil, err
+	}
+	return tdu, nil
+}
+
+// ensurePeerPacket refuses a composed value above the peer's packet limit.
+func (c *Connection) ensurePeerPacket(tdu []byte) error {
 	if limit := c.RemoteLimit(packet.HeaderMaximumPacketSize); limit > 0 {
 		m, _ := data.MeasureTdu(tdu, 0, len(tdu), 0)
 		if m.PayloadLength > limit {
-			return nil, core.ManagementError(core.ParserLimitExceeded,
+			return core.ManagementError(core.ParserLimitExceeded,
 				"Composed packet payload of %d bytes exceeds the peer's advertised %d-byte limit.", m.PayloadLength, limit)
 		}
 	}
-	return tdu, nil
+	return nil
+}
+
+// composeFailure is the local error of a request that could not be composed: a value the
+// peer's limits refuse fails it with Management ParserLimitExceeded.
+func composeFailure(err error) *core.Error {
+	var e *core.Error
+	if errors.As(err, &e) {
+		return e
+	}
+	if errors.Is(err, data.ErrLimit) {
+		return &core.Error{Type: core.Management, Code: core.ParserLimitExceeded, Message: err.Error(), Cause: err}
+	}
+	return core.FromError(err)
 }
 
 // Decode decodes the value of a received packet (nil when it carried none).
@@ -693,13 +780,43 @@ func (c *Connection) RequestWith(ctx context.Context, action uint8, opts Request
 	if err != nil {
 		return nil, err
 	}
+	return c.await(ctx, id, p)
+}
+
+// await waits for the answer to the request id, or forgets it when ctx ends first. A call that
+// is forgotten while it is pending is given up (docs/tensor-arguments.md, "Caller", step 3): its
+// argument leases end and LeaseEnded is sent for them, so a node still loading them stops and
+// never runs the function; a reply that arrives later is one to an unknown id.
+func (c *Connection) await(ctx context.Context, id uint32, p *pending) (any, error) {
 	select {
 	case r := <-p.done:
 		return r.value, r.err
 	case <-ctx.Done():
-		c.forget(id)
+		if p.call != nil && !p.call.abandon() {
+			// The result was being handed over as the caller gave up: nobody takes it, so the
+			// handles it holds are released.
+			go func() {
+				<-p.done
+				c.leases.releaseHandles(p.call.delivered)
+			}()
+			return nil, ctx.Err()
+		}
+		if c.forgetPending(id, p) && p.call != nil {
+			c.endCall(p.call, true)
+		}
 		return nil, ctx.Err()
 	}
+}
+
+// forgetPending forgets request id while p is what waits for it, and reports whether it did.
+func (c *Connection) forgetPending(id uint32, p *pending) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.requests[id] != p {
+		return false
+	}
+	delete(c.requests, id)
+	return true
 }
 
 // start sends a request whose answer p takes.
@@ -709,8 +826,14 @@ func (c *Connection) start(action uint8, p *pending, args []any) (uint32, error)
 	}
 	tdu, err := c.composeArgs(args)
 	if err != nil {
-		return 0, core.FromError(err)
+		return 0, composeFailure(err)
 	}
+	return c.startComposed(action, p, tdu)
+}
+
+// startComposed sends a request whose value is composed, and whose answer p takes.
+func (c *Connection) startComposed(action uint8, p *pending, tdu []byte) (uint32, error) {
+	p.action = action
 	c.mu.Lock()
 	if c.isClosed {
 		c.mu.Unlock()
@@ -845,6 +968,12 @@ func (c *Connection) dispatch(p *packet.Packet) error {
 	case packet.MethodRequest:
 		c.processRequest(p.Action, p.CallbackID, p.Tdu)
 	case packet.MethodNotification:
+		// Handled at the connection level, outside the queue that orders the notifications of
+		// resources (docs/tensor-arguments.md, "Notification: LeaseEnded").
+		if p.Action == packet.LeaseEnded {
+			c.leases.receiveLeaseEnded(p.Tdu)
+			return nil
+		}
 		if p.Action == packet.PropertyModified || p.Action == packet.EventOccurred || p.Action == packet.PropertyRegionModified {
 			return c.resourceNotification(p.Action, p.Tdu)
 		}
@@ -864,6 +993,12 @@ func (c *Connection) processRequest(action uint8, callbackID uint32, tdu *data.P
 	if action == packet.KeepAlive {
 		// Answered by every connection, with or without a warehouse: it is a listed feature.
 		c.keepAlive(callbackID, tdu)
+		return
+	}
+	if action == packet.GetLeaseRegion {
+		// A lease read is the connection's too, so a pure client serves the leases of its
+		// calls; no manager sees it (docs/tensor-arguments.md, "Request: GetLeaseRegion").
+		c.leases.serveRead(callbackID, tdu)
 		return
 	}
 	if c.hosted != nil && c.hosted.handles(action) {
@@ -896,7 +1031,7 @@ func (c *Connection) processRequest(action uint8, callbackID uint32, tdu *data.P
 // knownRequest reports a request code of protocol version 2.
 func knownRequest(action uint8) bool {
 	switch {
-	case action <= packet.GetPropertyRegion,
+	case action <= packet.GetLeaseRegion,
 		action >= packet.TypeDefIDsByNames && action <= packet.MoveResource,
 		action >= packet.KeepAlive && action <= packet.ResumeExecution:
 		return true
@@ -907,7 +1042,7 @@ func knownRequest(action uint8) bool {
 // knownReply reports a reply code of protocol version 2.
 func knownReply(action uint8) bool {
 	switch action {
-	case packet.ReplyCompleted, packet.ReplyPropagated, packet.ReplyStream,
+	case packet.ReplyCompleted, packet.ReplyPropagated, packet.ReplyStream, packet.ReplyLeased,
 		packet.ReplyPermissionError, packet.ReplyExecutionError,
 		packet.ReplyProgress, packet.ReplyChunk, packet.ReplyWarning:
 		return true
@@ -964,29 +1099,46 @@ func (c *Connection) dispatchReply(action uint8, callbackID uint32, tdu *data.Pa
 	c.mu.Lock()
 	p := c.requests[callbackID]
 	known := knownReply(action)
-	final := !known || action == packet.ReplyCompleted || action == packet.ReplyPermissionError || action == packet.ReplyExecutionError
+	final := !known || action == packet.ReplyCompleted || action == packet.ReplyLeased ||
+		action == packet.ReplyPermissionError || action == packet.ReplyExecutionError
 	if p != nil && final {
 		delete(c.requests, callbackID)
 	}
+	streamed := false
+	if p != nil {
+		if action == packet.ReplyStream {
+			p.streamed = true
+		}
+		streamed = p.streamed
+	}
 	c.mu.Unlock()
 	if p == nil {
-		return // abandoned, or already answered
+		// Abandoned, or already answered. A Leased reply to a call this side gave up is still
+		// read for its Leases, which are released (docs/tensor-arguments.md, "Caller", step 3).
+		if action == packet.ReplyLeased {
+			c.releaseLeasedReply(tdu)
+		}
+		return
 	}
 	if !known {
 		// A reply code of a later protocol: what it says cannot be known, so the request ends
 		// here instead of waiting for an answer that may never be understood.
-		unsupported := core.ManagementError(core.NotSupported, "Reply 0x%02X is not supported.", action)
-		if p.ordered != nil {
-			c.inOrder(false, func() { p.ordered(nil, unsupported) })
-		} else {
-			p.done <- reply{err: unsupported}
-		}
+		c.endCall(p.call, false)
+		c.settle(p, nil, core.ManagementError(core.NotSupported, "Reply 0x%02X is not supported.", action))
 		return
 	}
+	if action == packet.ReplyLeased {
+		c.receiveLeased(p, tdu, streamed)
+		return
+	}
+	if final {
+		// A call ends at its ending reply, and its argument leases with it, with no packet.
+		c.endCall(p.call, false)
+	}
 	value, err := c.Decode(tdu)
-	if p.ordered != nil {
+	if p.ordered != nil || p.callback != nil {
 		if !final {
-			return // an ordered request has one answer
+			return // an ordered request, or a lease read, has one answer
 		}
 		switch {
 		case err != nil:
@@ -999,12 +1151,13 @@ func (c *Connection) dispatchReply(action uint8, callbackID uint32, tdu *data.Pa
 			code, message := errorFields(value)
 			value, err = nil, &core.Error{Type: kind, Code: code, Message: message}
 		}
-		c.inOrder(false, func() { p.ordered(value, err) })
+		c.settle(p, value, err)
 		return
 	}
 	if err != nil {
 		if !final {
 			c.forget(callbackID)
+			c.endCall(p.call, false)
 		}
 		p.done <- reply{err: decodeFailure(err)}
 		return

@@ -69,6 +69,21 @@ type tensorFixture struct {
 		Size    []int  `json:"size"`
 		Message string `json:"message"`
 	} `json:"regionRejects"`
+	JSONNested []struct {
+		Name    string `json:"name"`
+		Element string `json:"element"`
+		JSON    string `json:"json"`
+		Shape   []int  `json:"shape"`
+		DataHex string `json:"dataHex"`
+	} `json:"jsonNested"`
+	Heads []struct {
+		Name       string `json:"name"`
+		Position   string `json:"position"`
+		Dtype      string `json:"dtype"`
+		Shape      []int  `json:"shape"`
+		ByteLength int64  `json:"byteLength"`
+		Hex        string `json:"hex"`
+	} `json:"heads"`
 }
 
 type fixtureTensor struct {
@@ -125,7 +140,7 @@ func TestTheFixtureIsTheOneThisLibrarySpeaks(t *testing.T) {
 	if f.FixtureVersion != 1 || f.ProtocolVersion != 2 {
 		t.Fatalf("fixture %d of protocol %d", f.FixtureVersion, f.ProtocolVersion)
 	}
-	if len(f.Descriptors) != 38 || len(f.Tensors) != 55 || len(f.Rejects) != 24 || len(f.Regions) != 60 {
+	if len(f.Descriptors) != 40 || len(f.Tensors) != 60 || len(f.Rejects) != 27 || len(f.Regions) != 63 {
 		t.Fatal("the fixture is not the one these tests were written for")
 	}
 }
@@ -441,6 +456,247 @@ func TestFloat16(t *testing.T) {
 	}
 	if _, err := Parse(MustCompose(T.F16)); !errors.Is(err, ErrParse) {
 		t.Fatalf("Float16 outside a tensor: %v", err)
+	}
+}
+
+// bfloat16Of is a bfloat16 by its bits, as a float32 bit pattern of its own.
+func bfloat16Of(bits uint32) float32 { return math.Float32frombits(bits) }
+
+func TestBFloat16(t *testing.T) {
+	for bits := 0; bits < 0x10000; bits++ {
+		b := BFloat16(bits)
+		f := b.Float32()
+		if math.Float32bits(f) != uint32(bits)<<16 {
+			t.Fatalf("0x%04x widens to 0x%08x", bits, math.Float32bits(f))
+		}
+		if back := BFloat16From(f); back != b {
+			t.Fatalf("0x%04x reads as %v and writes as 0x%04x", bits, f, uint16(back))
+		}
+		if f != f {
+			// The payload survives; widening to float64 may quiet a signalling NaN on the way.
+			if back := BFloat16FromFloat64(float64(f)); back != b && back != b|0x40 {
+				t.Fatalf("the NaN 0x%04x writes from a float64 as 0x%04x", bits, uint16(back))
+			}
+		} else if back := BFloat16FromFloat64(float64(f)); back != b {
+			t.Fatalf("0x%04x reads as %v and writes from a float64 as 0x%04x", bits, f, uint16(back))
+		}
+	}
+	cases := map[uint32]BFloat16{
+		math.Float32bits(1): 0x3F80, math.Float32bits(-2): 0xC000, math.Float32bits(0.333984375): 0x3EAB,
+		0x7F7FFFFF: 0x7F80, 0xFF7F7FFF: 0xFF7F, 0x7F800000: 0x7F80, 0xFF800000: 0xFF80, 0x80000000: 0x8000,
+		0x00000001: 0x0000, 0x00008000: 0x0000, 0x00008001: 0x0001, 0x00018000: 0x0002,
+		// A NaN keeps its sign and the top 7 bits of its payload, and stays a NaN when those are zero.
+		0x7FC00000: 0x7FC0, 0xFFC5FFFF: 0xFFC5, 0x7F800001: 0x7F81, 0xFF80FFFF: 0xFF81, 0x7FFFFFFF: 0x7FFF,
+	}
+	for single, want := range cases {
+		if got := BFloat16From(bfloat16Of(single)); got != want {
+			t.Errorf("0x%08x writes as 0x%04x, want 0x%04x", single, uint16(got), uint16(want))
+		}
+	}
+	wide := map[float64]BFloat16{
+		1: 0x3F80, math.Inf(1): 0x7F80, math.Inf(-1): 0xFF80, math.Copysign(0, -1): 0x8000,
+		1e39: 0x7F80, -1e39: 0xFF80, 1e300: 0x7F80, 1e-50: 0x0000, -1e-50: 0x8000,
+		// 2^128 - 2^119 is the tie between the largest finite value and 2^128: an infinity.
+		0x1p128 - 0x1p119: 0x7F80, math.Nextafter(0x1p128-0x1p119, 0): 0x7F7F,
+		0x1p-133: 0x0001, 0x1p-134: 0x0000, math.Nextafter(0x1p-134, 1): 0x0001, 3 * 0x1p-134: 0x0002,
+	}
+	for f, want := range wide {
+		if got := BFloat16FromFloat64(f); got != want {
+			t.Errorf("%v writes as 0x%04x, want 0x%04x", f, uint16(got), uint16(want))
+		}
+	}
+	// A NaN keeps its sign and the top 7 bits of its fraction, read from the float64's bits.
+	nans := map[uint64]BFloat16{
+		0x7FF8000000000000: 0x7FC0, 0xFFFA000000000000: 0xFFD0, 0x7FF4000000000000: 0x7FA0,
+		0x7FF0000000000001: 0x7F81, 0xFFF0000000000001: 0xFF81,
+	}
+	for double, want := range nans {
+		if got := BFloat16FromFloat64(math.Float64frombits(double)); got != want {
+			t.Errorf("the NaN 0x%016x writes as 0x%04x, want 0x%04x", double, uint16(got), uint16(want))
+		}
+	}
+}
+
+func TestBFloat16RoundsToNearestEvenOnce(t *testing.T) {
+	for bits := 0; bits < 0x10000; bits++ {
+		if bits&0x7F80 == 0x7F80 {
+			continue // an infinity or a NaN has no next value
+		}
+		b := BFloat16(bits)
+		next := BFloat16(bits + 1) // one more unit of magnitude, in either sign
+		even := b
+		if bits&1 == 1 {
+			even = next
+		}
+		// Halfway, a float32 rounds to the even neighbour, and so does the exact float64.
+		middle := uint32(bits)<<16 | 0x8000
+		if got := BFloat16From(bfloat16Of(middle)); got != even {
+			t.Fatalf("the middle of 0x%04x and its next writes as 0x%04x", bits, uint16(got))
+		}
+		if got := BFloat16From(bfloat16Of(middle - 1)); got != b {
+			t.Fatalf("below the middle of 0x%04x writes as 0x%04x", bits, uint16(got))
+		}
+		if got := BFloat16From(bfloat16Of(middle + 1)); got != next {
+			t.Fatalf("above the middle of 0x%04x writes as 0x%04x", bits, uint16(got))
+		}
+		exact := float64(bfloat16Of(middle))
+		if got := BFloat16FromFloat64(exact); got != even {
+			t.Fatalf("the float64 middle of 0x%04x writes as 0x%04x", bits, uint16(got))
+		}
+		// Next to the middle, a float64 rounds to the float32 middle; rounding again from there
+		// would take the even neighbour, which is wrong for one of these two.
+		outward := math.Inf(1)
+		if exact < 0 {
+			outward = math.Inf(-1)
+		}
+		if got := BFloat16FromFloat64(math.Nextafter(exact, outward)); got != next {
+			t.Fatalf("just past the middle of 0x%04x writes as 0x%04x", bits, uint16(got))
+		}
+		if got := BFloat16FromFloat64(math.Nextafter(exact, 0)); got != b {
+			t.Fatalf("just short of the middle of 0x%04x writes as 0x%04x", bits, uint16(got))
+		}
+	}
+}
+
+// numbersOf flattens the numbers of a nested JSON array in row-major order.
+func numbersOf(value any) []float64 {
+	if list, ok := value.([]any); ok {
+		var out []float64
+		for _, item := range list {
+			out = append(out, numbersOf(item)...)
+		}
+		return out
+	}
+	return []float64{value.(float64)}
+}
+
+// Go has no JSON form of a tensor, but a nested array of numbers is what BFloat16FromFloat64
+// narrows: each number is read as a float64 and rounded once.
+func TestBFloat16NarrowsTheNumbersOfTheFixture(t *testing.T) {
+	seen := 0
+	for _, e := range loadTensorFixture(t).JSONNested {
+		if e.Element != "BFloat16" {
+			continue
+		}
+		seen++
+		t.Run(e.Name, func(t *testing.T) {
+			var nested any
+			if err := json.Unmarshal([]byte(e.JSON), &nested); err != nil {
+				t.Fatal(err)
+			}
+			numbers := numbersOf(nested)
+			elements := make([]BFloat16, len(numbers))
+			for i, n := range numbers {
+				elements[i] = BFloat16FromFloat64(n)
+			}
+			tensor, err := NewTensor(e.Shape, elements)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := tensor.Bytes(); !bytes.Equal(got, unhex(t, e.DataHex)) {
+				t.Fatalf("%s narrows to %x, want %s", e.JSON, got, e.DataHex)
+			}
+		})
+	}
+	if seen == 0 {
+		t.Fatal("the fixture has no BFloat16 numbers")
+	}
+}
+
+func TestBFloat16Tensors(t *testing.T) {
+	weights := MustTensor([]int{2, 3}, []BFloat16{BFloat16From(1), BFloat16From(0.5), BFloat16From(-2),
+		BFloat16(0x7F7F), BFloat16(0x0080), BFloat16(0x7FC5)})
+	if weights.String() != "Tensor<BFloat16>[2,3]" {
+		t.Fatalf("%v", weights)
+	}
+	wire := MustCompose(weights)
+	if want := "8817" + "4919020200000003000000" + "803f003f00c07f7f8000c57f"; hex.EncodeToString(wire) != want {
+		t.Fatalf("composed %x, want %s", wire, want)
+	}
+	if got := hex.EncodeToString(T.Tensor(T.BF16, 2, 3).Compose()); got != "4919020200000003000000" {
+		t.Fatalf("the descriptor is %s", got)
+	}
+	value, err := Parse(wire)
+	if err != nil || !TensorsEqual(AsTensor(value), weights) {
+		t.Fatalf("%v (%v)", value, err)
+	}
+	// The bit patterns travel unchanged and stay BFloat16: never UInt16, never another float.
+	if back, ok := TensorData[BFloat16](value); !ok || !reflect.DeepEqual(back, weights.Data) {
+		t.Fatalf("%v", value)
+	}
+	if _, ok := TensorData[uint16](value); ok {
+		t.Fatal("BFloat16 elements were read as uint16")
+	}
+	bits := MustTensor([]int{1, 3}, []uint16{0x3F80, 0x3F80, 0x3F80})
+	if err := weights.AssignRegion(TensorRegion{Offset: []int{0, 0}, Value: bits}); err == nil {
+		t.Fatal("a region of UInt16 was assigned into BFloat16 elements")
+	}
+	if CheckTensor("x", T.AnyTensor(T.BF16), bits) == nil || CheckTensor("x", T.AnyTensor(T.U16), weights) == nil ||
+		CheckTensor("x", T.Tensor(T.BF16, Free, 3), weights) != nil {
+		t.Fatal("a declaration of BFloat16 accepts BFloat16 elements alone")
+	}
+	if got := TruOf(reflect.TypeOf(weights), nil).String(); got != "Tensor<BFloat16>" {
+		t.Fatalf("a *Tensor[BFloat16] is declared %s", got)
+	}
+	if element, ok := TensorElementOf(reflect.TypeOf(weights)); !ok || element != TruBFloat16 {
+		t.Fatalf("the element of a *Tensor[BFloat16] is %v", element)
+	}
+	if TensorElementSize(TruBFloat16) != 2 || TruBFloat16.String() != "BFloat16" {
+		t.Fatal("BFloat16 is two bytes")
+	}
+	if d, err := ParseTensorType("bfloat16[*,4]"); err != nil || d.String() != "Tensor<BFloat16>[*,4]" {
+		t.Fatalf("%v (%v)", d, err)
+	}
+}
+
+func TestBFloat16IsValidOnlyInATensor(t *testing.T) {
+	descriptors := map[string][]byte{
+		"alone":         {byte(TruBFloat16)},
+		"nullable":      T.Nullable(T.BF16).Compose(),
+		"a list":        T.List(T.BF16).Compose(),
+		"a map's value": T.Map(T.I32, T.BF16).Compose(),
+		"a map's key":   T.Map(T.BF16, T.I32).Compose(),
+		"a tuple":       T.Tuple(T.I32, T.BF16).Compose(),
+	}
+	for name, raw := range descriptors {
+		_, _, err := ParseTru(raw, 0, len(raw), DefaultMaximumTypeMetadataDepth)
+		if !errors.Is(err, ErrParse) || err.Error() != "BFloat16 is valid only as the element type of a tensor." {
+			t.Errorf("BFloat16 in %s: %v", name, err)
+		}
+	}
+	if _, err := Parse(MustCompose(T.BF16)); !errors.Is(err, ErrParse) {
+		t.Fatalf("BFloat16 outside a tensor: %v", err)
+	}
+	if _, err := Parse(MustCompose(T.F16)); err == nil || err.Error() != "Float16 is valid only as the element type of a tensor." {
+		t.Fatalf("Float16 outside a tensor: %v", err)
+	}
+}
+
+// The heads of the fixture's values: a head of every element type reads and composes the same.
+func TestTensorHeadsOfTheFixture(t *testing.T) {
+	for _, e := range loadTensorFixture(t).Heads {
+		if e.Position != "value" {
+			continue
+		}
+		t.Run(e.Name, func(t *testing.T) {
+			raw := unhex(t, e.Hex)
+			value, used, err := NewParser(nil).ParseStateAt(raw, 0)
+			head, ok := value.(*TensorHead)
+			if err != nil || !ok || used != len(raw) {
+				t.Fatalf("read as %#v (%d of %d bytes, %v)", value, used, len(raw), err)
+			}
+			element := elementNamed(t, e.Dtype).Kind
+			if head.Element != element || !reflect.DeepEqual(head.Shape, append([]int{}, e.Shape...)) || head.ByteLength() != e.ByteLength {
+				t.Fatalf("read %s (%d bytes)", head, head.ByteLength())
+			}
+			built, err := NewTensorHead(element, e.Shape...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := hex.EncodeToString(MustCompose(built)); got != e.Hex {
+				t.Fatalf("composes to %s, want %s", got, e.Hex)
+			}
+		})
 	}
 }
 

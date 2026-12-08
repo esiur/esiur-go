@@ -155,8 +155,20 @@ func (r *RemoteResource) ModifiedAt(name string) time.Time {
 	return r.dates[p.Index]
 }
 
-// Invoke calls an exported function of the resource.
+// Invoke calls an exported function of the resource. A tensor argument the peer's limits refuse
+// is leased, and a leased result is checked against the declared return type and loaded
+// (docs/tensor-arguments.md).
 func (r *RemoteResource) Invoke(ctx context.Context, name string, args ...any) (any, error) {
+	return r.invoke(ctx, name, false, args)
+}
+
+// InvokeLeased is Invoke with the handle API (CallOptions.Leased): a leased result resolves at once
+// with handles in place of the leased tensors, and nothing is read. The caller releases them.
+func (r *RemoteResource) InvokeLeased(ctx context.Context, name string, args ...any) (any, error) {
+	return r.invoke(ctx, name, true, args)
+}
+
+func (r *RemoteResource) invoke(ctx context.Context, name string, leased bool, args []any) (any, error) {
 	f, err := r.typeDef.FindFunction(name)
 	if err != nil {
 		return nil, err
@@ -176,14 +188,15 @@ func (r *RemoteResource) Invoke(ctx context.Context, name string, args ...any) (
 			return nil, err
 		}
 	}
+	options := CallOptions{Leased: leased, ReturnType: f.ReturnType, FunctionName: f.Name}
 	if resource.IsStatic(f) {
 		typeID := r.typeID
 		if typeID == 0 {
 			typeID = r.typeDef.ID()
 		}
-		return r.conn.StaticCall(ctx, typeID, f.Index, args...)
+		return r.conn.call(ctx, packet.StaticCall, []any{typeID, uint16(f.Index)}, argsList(args), options)
 	}
-	return r.conn.Invoke(ctx, r.instanceID, f.Index, args...)
+	return r.conn.call(ctx, packet.InvokeFunction, []any{r.instanceID, uint16(f.Index)}, argsList(args), options)
 }
 
 // Set writes a property on the peer; the cached value follows once it accepts.
@@ -931,14 +944,29 @@ func (c *Connection) rememberTypeDef(info any, requested uint64) (*resource.Type
 	return td, nil
 }
 
-// Invoke calls function index of the peer's resource instanceID.
+// Invoke calls function index of the peer's resource instanceID, its arguments by position.
 func (c *Connection) Invoke(ctx context.Context, instanceID uint32, index int, args ...any) (any, error) {
-	return c.Request(ctx, packet.InvokeFunction, int64(instanceID), uint16(index), argsList(args))
+	return c.call(ctx, packet.InvokeFunction, []any{instanceID, uint16(index)}, argsList(args), CallOptions{})
+}
+
+// InvokeIndexed calls function index of the peer's resource instanceID with the arguments keyed
+// by their index, the ones left out taking their defaults (the indexed form of
+// docs/tensor-arguments.md, "Call requests").
+func (c *Connection) InvokeIndexed(ctx context.Context, instanceID uint32, index int, args map[uint8]any) (any, error) {
+	if args == nil {
+		args = map[uint8]any{}
+	}
+	return c.call(ctx, packet.InvokeFunction, []any{instanceID, uint16(index)}, args, CallOptions{})
 }
 
 // StaticCall calls static function index of the peer's type typeID.
 func (c *Connection) StaticCall(ctx context.Context, typeID uint64, index int, args ...any) (any, error) {
-	return c.Request(ctx, packet.StaticCall, typeID, uint16(index), argsList(args))
+	return c.call(ctx, packet.StaticCall, []any{typeID, uint16(index)}, argsList(args), CallOptions{})
+}
+
+// ProcedureCall calls the peer's procedure name.
+func (c *Connection) ProcedureCall(ctx context.Context, name string, args ...any) (any, error) {
+	return c.call(ctx, packet.ProcedureCall, []any{name}, argsList(args), CallOptions{})
 }
 
 func argsList(args []any) []any {
@@ -1166,6 +1194,12 @@ func (c *Connection) notificationTarget(values []any) (r *RemoteResource, cursor
 // lost. A property is no longer what the node holds, so its copy is marked and the whole state
 // asked for.
 func (c *Connection) dropNotification(action uint8, values []any, reason error) {
+	if len(values) < 5 {
+		// A head where the target is (docs/tensor-arguments.md, "Where a head is valid"): the
+		// notification names nothing this side can mark, and it is dropped all the same.
+		log.Printf("esiur: dropping notification 0x%02X: %v", action, reason)
+		return
+	}
 	r, cursor, index, ok := c.notificationTarget(values)
 	if !ok {
 		return

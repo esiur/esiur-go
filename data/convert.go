@@ -9,20 +9,21 @@ import (
 )
 
 var (
-	typeAny        = reflect.TypeOf((*any)(nil)).Elem()
-	typeBytes      = reflect.TypeOf([]byte(nil))
-	typeTime       = reflect.TypeOf(time.Time{})
-	typeUUID       = reflect.TypeOf(UUID{})
-	typeDecimal    = reflect.TypeOf(Decimal{})
-	typeInt128     = reflect.TypeOf(Int128{})
-	typeUInt128    = reflect.TypeOf(UInt128{})
-	typeChar16     = reflect.TypeOf(Char16(0))
-	typeMap        = reflect.TypeOf(Map(nil))
-	typeTypedTuple = reflect.TypeOf(TypedTuple{})
-	typeTru        = reflect.TypeOf((*Tru)(nil)).Elem()
-	typeString     = reflect.TypeOf("")
-	typeResourceID = reflect.TypeOf(ResourceID{})
-	typeIndexed    = reflect.TypeOf((*IndexedStructure)(nil)).Elem()
+	typeAny         = reflect.TypeOf((*any)(nil)).Elem()
+	typeBytes       = reflect.TypeOf([]byte(nil))
+	typeTime        = reflect.TypeOf(time.Time{})
+	typeUUID        = reflect.TypeOf(UUID{})
+	typeDecimal     = reflect.TypeOf(Decimal{})
+	typeInt128      = reflect.TypeOf(Int128{})
+	typeUInt128     = reflect.TypeOf(UInt128{})
+	typeChar16      = reflect.TypeOf(Char16(0))
+	typeMap         = reflect.TypeOf(Map(nil))
+	typeTypedTuple  = reflect.TypeOf(TypedTuple{})
+	typeTru         = reflect.TypeOf((*Tru)(nil)).Elem()
+	typeTensorLease = reflect.TypeOf((*TensorLeaseType)(nil)).Elem()
+	typeString      = reflect.TypeOf("")
+	typeResourceID  = reflect.TypeOf(ResourceID{})
+	typeIndexed     = reflect.TypeOf((*IndexedStructure)(nil)).Elem()
 )
 
 // resourceInterfaces are the interface types that mark a Go type as a resource; the resource
@@ -489,6 +490,10 @@ func TruOf(t reflect.Type, types *TypeRegistry) Tru {
 		// A *Tensor[E] has an element type and no shape of its own: any rank, unless declared.
 		return TensorType{Element: element, AnyRank: true}
 	}
+	if element, ok := TensorLeaseElementOf(t); ok {
+		// A lease handle stands for the tensor it serves: it is declared as that tensor is.
+		return TensorType{Element: element, AnyRank: true}
+	}
 	if isResourceType(t) {
 		return T.Resource
 	}
@@ -534,4 +539,21 @@ func TruOf(t reflect.Type, types *TypeRegistry) Tru {
 		return T.Map(TruOf(t.Key(), types), TruOf(t.Elem(), types))
 	}
 	return T.Dynamic
+}
+
+// TensorLeaseType is implemented by a handle type that stands for a tensor served by a lease
+// (ep.TensorLease[E], docs/tensor-arguments.md, "Compatibility"): a parameter or a return value
+// of that type is declared Tensor<E> on the wire, as one of type *Tensor[E] is. TensorElement
+// must not use its receiver, which may be nil.
+type TensorLeaseType interface {
+	TensorElement() TruIdentifier
+}
+
+// TensorLeaseElementOf is the element type of a lease handle type (*ep.TensorLease[float32] is
+// Float32); false for every other type.
+func TensorLeaseElementOf(t reflect.Type) (TruIdentifier, bool) {
+	if t == nil || t.Kind() != reflect.Pointer || !t.Implements(typeTensorLease) {
+		return 0, false
+	}
+	return reflect.Zero(t).Interface().(TensorLeaseType).TensorElement(), true
 }

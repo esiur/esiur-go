@@ -27,7 +27,7 @@ import (
 func (h *hostedSession) applyHeads(values []any) {
 	allocation := int64(h.conn.RemoteLimit(packet.HeaderMaximumAllocationSize))
 	packetLimit := int64(h.conn.RemoteLimit(packet.HeaderMaximumPacketSize))
-	inlineLimit := h.conn.cfg.InlineTensorLimit
+	inlineLimit := h.conn.InlineTensorLimit()
 
 	type inlineTensor struct {
 		index int
@@ -70,7 +70,7 @@ func (h *hostedSession) notifyProperty(action uint8, id uint32, change resource.
 	bytes := data.TensorByteLength(elements)
 	head := false
 	if bytes > 0 {
-		inlineLimit := h.conn.cfg.InlineTensorLimit
+		inlineLimit := h.conn.InlineTensorLimit()
 		allocation := int64(h.conn.RemoteLimit(packet.HeaderMaximumAllocationSize))
 		head = (inlineLimit > 0 && bytes > inlineLimit) || (allocation > 0 && bytes > allocation)
 	}

@@ -1,5 +1,55 @@
 # Release notes
 
+## Unreleased
+
+- **`BFloat16` tensor elements** (`docs/tensor-bfloat16.md` of esiur-dotnet). A new element type,
+  TRU `0x19` (`data.TruBFloat16`), two bytes: the upper half of a `float32` bit pattern.
+  `data.BFloat16` is the element (a `uint16` of bits, beside `data.Float16`) and `data.T.BF16` the
+  descriptor; `BFloat16From` and `BFloat16FromFloat64` round to nearest even, once, and
+  `.Float32()` widens exactly. The bits travel unchanged and are never converted to another
+  element type. Like `Float16` it is valid only as a tensor element. Part of the protocol version
+  2 baseline: a peer from an earlier preview rejects it.
+- **Tensors above the limits as arguments and return values** (`docs/tensor-arguments.md` of
+  esiur-dotnet). A tensor argument or return value that the peer's limits refuse, or that passes
+  `Config.InlineTensorLimit`, travels as a head and is served by a *lease*: the receiver reads it
+  in chunks with the new request `GetLeaseRegion` (0x7), and either side ends it with the new
+  notification `LeaseEnded` (0xC). A result that holds a head is answered with the new ending
+  reply `Leased` (0x3). New exception codes `core.LeaseNotFound` (48) and `core.TransferFailed`
+  (49). A head may be an argument, the result, or a field or element of a record or tuple that is
+  one; anywhere else it is answered `ParseError` and never closes the connection.
+- **Call requests.** `InvokeFunction`, `StaticCall` and `ProcedureCall` end in a new item,
+  `Leases`: the lease ids of the heads in the arguments, or `Null`. The arguments are a positional
+  list or a `TypedMap<UInt8, Dynamic>` by argument index, which a node now reads too
+  (`Connection.InvokeWith` sends it from a `map[uint8]any`); a bare value or a dynamic `Map` is
+  answered `ParseError`. A caller checks the peer's allocation limit as well as its packet limit,
+  and an inline argument above the allocation limit is answered `ParserLimitExceeded` instead of
+  `ParseError`.
+- **Loading and handles.** A node loads leased arguments before the method runs, and a caller
+  loads a leased result, both in chunks within `LeaseReadWindow`. The handle API takes the lease
+  instead: a method parameter of type `*ep.TensorLease[E]`, `Connection.InvokeLeased`,
+  `StaticCallLeased`, `RemoteResource.InvokeLeased`, or `CallOptions{Leased: true}`.
+  `*ep.TensorLease[E]` has `LeaseID`, `Head`, `Region(ctx, offset, size)`, `Load(ctx, progress)`
+  and `Release`; `ep.AnyTensorLease` and `ep.TensorLeaseOf[E]` hold and type one, and a record
+  whose Go type cannot hold a handle comes back as a `*data.LeasedRecord`. A handle sent back to
+  its owner moves no elements. `resource.Signature.MaximumBytes` refuses a larger leased argument
+  before any read. A pure client with no warehouse serves the leases of its arguments.
+- **Settings**, in `ep.LeaseConfig`, embedded in `ep.Config`: `MaximumArgumentLoad`,
+  `MaximumResultLoad` and `MaximumLeasedBytes` (256 MiB each), `MaximumLeases` (1024),
+  `LeaseIdleTimeout` (60 s), `MaximumPendingLeaseReads` (64), `LeaseCopies` (false),
+  `LeaseReadWindow` (4) and `LeaseStallTimeout` (30 s). In a `Config` 0 is the default and a
+  negative value no bound (or never); `Connection.LeaseSettings` and `SetLeaseSettings` read and
+  change what a connection applies, where 0 is no bound. `Warehouse.SetMaximumLeasedBytes` (0, no
+  bound) bounds the process. `Config.InlineTensorLimit` now applies to arguments and results, on
+  clients as on nodes.
+- **Events above the limits are refused on the sender.** An event argument the peer's limits
+  refuse skips that connection, is reported to `Connection.OnEventRefused` and counted in
+  `Metrics().RefusedEvents`; the other subscribers receive it and the receiver no longer closes the
+  connection.
+- **Breaking for previews.** Calls do not cross between this release and an earlier preview such
+  as v0.2.0-rc.1: a node of this release answers a call request without `Leases` with
+  `ParseError`, and an earlier preview answers a leased argument with `ParseError`, fails a
+  `Leased` reply and answers `GetLeaseRegion` with `NotSupported`.
+
 ## v0.2.0-rc.1
 
 Tensor values and region updates, as designed in `docs/tensor-type.md` of esiur-dotnet. This

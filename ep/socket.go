@@ -37,6 +37,18 @@ type Socket interface {
 	RemoteAddr() string
 }
 
+// pacedSocket is a socket that counts the bytes handed to Send and not written yet, and reports
+// when that count falls: what the sender guard of lease reads reads (docs/tensor-arguments.md,
+// "The sender guard"). A socket that does not implement it has nothing unsent as far as the guard
+// can tell, and lease reads are then bounded by the holder's window and the owner's bound per
+// read alone.
+type pacedSocket interface {
+	// unsentBytes is the bytes handed to Send and not written yet.
+	unsentBytes() int
+	// setDrained has drained called, from the goroutine that writes, after each write.
+	setDrained(drained func())
+}
+
 // transport is what a streamSocket reads from and writes to.
 type transport interface {
 	read() ([]byte, error)
@@ -58,6 +70,9 @@ type streamSocket struct {
 	notified  bool
 	receiver  Receiver
 	closeOnce sync.Once
+	// unsent is the bytes queued and not written yet, and drained is told when it falls.
+	unsent  int
+	drained func()
 }
 
 func newStreamSocket(t transport) *streamSocket {
@@ -94,7 +109,20 @@ func (s *streamSocket) Send(data []byte) {
 		return
 	}
 	s.queue = append(s.queue, data)
+	s.unsent += len(data)
 	s.cond.Signal()
+}
+
+func (s *streamSocket) unsentBytes() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unsent
+}
+
+func (s *streamSocket) setDrained(drained func()) {
+	s.mu.Lock()
+	s.drained = drained
+	s.mu.Unlock()
 }
 
 func (s *streamSocket) Close() {
@@ -152,6 +180,18 @@ func (s *streamSocket) writeLoop() {
 				s.finish()
 				return
 			}
+			// The count falls: the guard's waiting replies may go now. They are sent by the
+			// guard, never by the goroutine that reads.
+			s.mu.Lock()
+			s.unsent -= len(b)
+			if s.unsent < 0 {
+				s.unsent = 0
+			}
+			drained := s.drained
+			s.mu.Unlock()
+			if drained != nil {
+				drained()
+			}
 		}
 	}
 }
@@ -162,6 +202,7 @@ func (s *streamSocket) finish() {
 		s.mu.Lock()
 		s.closed = true
 		s.queue = nil
+		s.unsent = 0
 		r := s.receiver
 		s.cond.Broadcast()
 		s.mu.Unlock()

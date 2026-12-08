@@ -39,6 +39,27 @@ type HostedFunction struct {
 	// Returns and Arguments are the types peers are shown (see FunctionTyper).
 	Returns   data.Tru
 	Arguments []data.Tru
+	// MaximumBytes are the most bytes a leased tensor may have as each argument, 0 for no bound
+	// of its own (see Signature).
+	MaximumBytes []int64
+}
+
+// LeaseParameter reports a parameter that takes the handle of a leased tensor
+// (*ep.TensorLease[E], docs/tensor-arguments.md, "Node", step 6) in place of the loaded tensor.
+func (f *HostedFunction) LeaseParameter(i int) bool {
+	if i < 0 || i >= len(f.Params) {
+		return false
+	}
+	_, ok := data.TensorLeaseElementOf(f.Params[i])
+	return ok
+}
+
+// MaximumBytesOf is the most bytes a leased tensor may have as argument i; 0 for no bound.
+func (f *HostedFunction) MaximumBytesOf(i int) int64 {
+	if i < 0 || i >= len(f.MaximumBytes) {
+		return 0
+	}
+	return f.MaximumBytes[i]
 }
 
 // HostedEvent is one exported event of a hosted type.
@@ -77,6 +98,11 @@ var (
 type Signature struct {
 	Returns   data.Tru
 	Arguments []data.Tru
+	// MaximumBytes declares, per argument, the most bytes a tensor that travels as a head may have
+	// (docs/tensor-arguments.md, "Node", step 3): a larger one is refused before any of it is read.
+	// 0, or no entry, is no bound of its own. It is local to the node and not part of the
+	// definition a peer receives.
+	MaximumBytes []int64
 }
 
 // FunctionTyper is implemented by a resource type that declares the wire types of some
@@ -315,6 +341,10 @@ func describe(t reflect.Type, id uint64, types *data.TypeRegistry, nameOf data.N
 			return nil, fmt.Errorf("esiur: %s.%s takes %d arguments and declares %d", st.Name(), m.Name, len(hf.Params), len(signature.Arguments))
 		}
 		hf.Returns = returns
+		if len(signature.MaximumBytes) > len(hf.Params) {
+			return nil, fmt.Errorf("esiur: %s.%s takes %d arguments and declares the size of %d", st.Name(), m.Name, len(hf.Params), len(signature.MaximumBytes))
+		}
+		hf.MaximumBytes = signature.MaximumBytes
 		fi := data.FunctionDefInfo{
 			MemberDefInfo: data.MemberDefInfo{Index: len(h.Functions), Name: hf.Name},
 			ReturnType:    returns,

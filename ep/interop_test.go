@@ -150,6 +150,11 @@ func TestGoClientAgainstEsiurTsServer(t *testing.T) {
 	if v, err := greeter.Invoke(ctx, "add", 2, 40); err != nil || fmt.Sprint(v) != "42" {
 		t.Errorf("add %v %v", v, err)
 	}
+	// The indexed form of the arguments (docs/tensor-arguments.md, "Call requests").
+	add, _ := greeter.TypeDef().FindFunction("add")
+	if v, err := c.InvokeIndexed(ctx, greeter.InstanceID(), add.Index, map[uint8]any{1: 40, 0: 2}); err != nil || fmt.Sprint(v) != "42" {
+		t.Errorf("add with indexed arguments %v %v", v, err)
+	}
 	if v, err := greeter.Invoke(ctx, "range", 4); err != nil || fmt.Sprint(v) != "[0 1 2 3]" {
 		t.Errorf("range %#v %v", v, err)
 	}
@@ -320,6 +325,7 @@ func TestEsiurTsClientUsesGoServer(t *testing.T) {
 	check("cycle", true)
 	check("greet", "Hi TS")
 	check("add", float64(42))
+	check("addIndexed", float64(42))
 	check("range", []any{float64(0), float64(1), float64(2), float64(3)})
 	check("slow", "QUIET")
 	check("echoId", float64(resourceID(node.other)))

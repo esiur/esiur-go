@@ -31,7 +31,7 @@ const (
 
 var tensorElementSizes = map[TruIdentifier]int{
 	TruBool: 1, TruUInt8: 1, TruInt8: 1, TruUInt16: 2, TruInt16: 2, TruUInt32: 4, TruInt32: 4,
-	TruFloat32: 4, TruUInt64: 8, TruInt64: 8, TruFloat64: 8, TruFloat16: 2,
+	TruFloat32: 4, TruUInt64: 8, TruInt64: 8, TruFloat64: 8, TruFloat16: 2, TruBFloat16: 2,
 }
 
 // TensorElementSize is the number of bytes of one element of a tensor element type, or 0 when
@@ -374,9 +374,65 @@ func Float16From(f float32) Float16 {
 	return Float16(sign | uint16(half))
 }
 
+// BFloat16 is the bfloat16 number of machine learning, kept as its 16 bits: the upper half of
+// the bits of a float32, so it has the range of a float32 and 8 bits of precision. It exists only
+// as a tensor element type; arithmetic is done on its Float32 value.
+type BFloat16 uint16
+
+// Float32 is the exact value of b.
+func (b BFloat16) Float32() float32 { return math.Float32frombits(uint32(b) << 16) }
+
+// BFloat16From rounds f to the nearest bfloat16, ties to even; a value too large becomes an
+// infinity of its sign. A NaN stays a NaN of its sign and keeps the top 7 bits of its payload
+// (the lowest is set when those are all zero).
+func BFloat16From(f float32) BFloat16 {
+	bits := math.Float32bits(f)
+	if bits&0x7F800000 == 0x7F800000 && bits&0x7FFFFF != 0 {
+		nan := uint16(bits >> 16)
+		if nan&0x7F == 0 {
+			nan |= 1
+		}
+		return BFloat16(nan)
+	}
+	// A carry out of the fraction increments the exponent, which is the right result, up to
+	// infinity; subnormals round the same way.
+	rest := bits & 0xFFFF
+	result := bits >> 16
+	if rest > 0x8000 || (rest == 0x8000 && result&1 == 1) {
+		result++
+	}
+	return BFloat16(result)
+}
+
+// BFloat16FromFloat64 rounds f to the nearest bfloat16, ties to even, once: not through a
+// float32, which would round twice. A NaN keeps its sign and the top 7 bits of its fraction, the
+// lowest set when those are all zero.
+func BFloat16FromFloat64(f float64) BFloat16 {
+	if math.IsNaN(f) {
+		// The sign and the top 7 bits of the fraction; the lowest is set when those are zero.
+		bits := math.Float64bits(f)
+		payload := uint16(bits>>45) & 0x7F
+		if payload == 0 {
+			payload = 1
+		}
+		return BFloat16(uint16(bits>>48)&0x8000 | 0x7F80 | payload)
+	}
+	single := float32(f)
+	// Where the float32 is inexact, it is replaced by the value truncated toward zero with its
+	// last bit set (round to odd), which leaves the rounding to bfloat16 correct.
+	if float64(single) != f {
+		bits := math.Float32bits(single)
+		if math.Abs(float64(single)) > math.Abs(f) {
+			bits--
+		}
+		single = math.Float32frombits(bits | 1)
+	}
+	return BFloat16From(single)
+}
+
 // TensorElement is the Go types of a tensor's elements, one for each element type.
 type TensorElement interface {
-	bool | uint8 | int8 | uint16 | int16 | uint32 | int32 | float32 | uint64 | int64 | float64 | Float16
+	bool | uint8 | int8 | uint16 | int16 | uint32 | int32 | float32 | uint64 | int64 | float64 | Float16 | BFloat16
 }
 
 func elementOf[E TensorElement]() TruIdentifier {
@@ -404,6 +460,8 @@ func elementOf[E TensorElement]() TruIdentifier {
 		return TruInt64
 	case float64:
 		return TruFloat64
+	case BFloat16:
+		return TruBFloat16
 	}
 	return TruFloat16
 }
@@ -585,6 +643,8 @@ func (t *Tensor[E]) Bytes() []byte {
 		return put16(d)
 	case []Float16:
 		return put16(d)
+	case []BFloat16:
+		return put16(d)
 	case []uint32:
 		return put32(d)
 	case []int32:
@@ -653,6 +713,8 @@ func decodeTensor(element TruIdentifier, shape []int, b []byte) AnyTensor {
 		return &Tensor[int16]{shape, get16[int16](b)}
 	case TruFloat16:
 		return &Tensor[Float16]{shape, get16[Float16](b)}
+	case TruBFloat16:
+		return &Tensor[BFloat16]{shape, get16[BFloat16](b)}
 	case TruUInt32:
 		return &Tensor[uint32]{shape, get32[uint32](b)}
 	case TruInt32:
@@ -926,6 +988,7 @@ var tensorGoTypes = map[TruIdentifier]reflect.Type{
 	TruInt32: reflect.TypeOf((*Tensor[int32])(nil)), TruFloat32: reflect.TypeOf((*Tensor[float32])(nil)),
 	TruUInt64: reflect.TypeOf((*Tensor[uint64])(nil)), TruInt64: reflect.TypeOf((*Tensor[int64])(nil)),
 	TruFloat64: reflect.TypeOf((*Tensor[float64])(nil)), TruFloat16: reflect.TypeOf((*Tensor[Float16])(nil)),
+	TruBFloat16: reflect.TypeOf((*Tensor[BFloat16])(nil)),
 }
 
 // TensorElementOf is the element type of a Go tensor type (*Tensor[float32] is Float32); false

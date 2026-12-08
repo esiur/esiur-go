@@ -29,8 +29,11 @@ type ServerConfig struct {
 	EncryptionProviders []security.EncryptionProvider
 	// InlineTensorLimit makes every tensor of more bytes than this travel to every peer as a
 	// head, without its elements, whatever the peer allows. 0, the default, leaves the decision
-	// to the limits each peer advertises.
+	// to the limits each peer advertises. It is the default of every connection the server
+	// accepts (Connection.SetInlineTensorLimit changes one).
 	InlineTensorLimit int64
+	// LeaseConfig is given to every connection the server accepts (see Config).
+	LeaseConfig
 }
 
 // Server accepts EP connections and serves a Warehouse to them. Every accepted socket becomes a
@@ -88,7 +91,7 @@ func (s *Server) Accept(socket Socket) *Connection {
 	c := NewConnection(Config{
 		Parser: &parser, DenyAnonymous: s.cfg.DenyAnonymous,
 		AuthenticationTimeout: s.cfg.AuthenticationTimeout, Warehouse: s.Warehouse,
-		InlineTensorLimit: s.cfg.InlineTensorLimit,
+		InlineTensorLimit: s.cfg.InlineTensorLimit, LeaseConfig: s.cfg.LeaseConfig,
 	})
 	c.StartResponderHandshake() // wait for the peer's Initialize
 	s.mu.Lock()

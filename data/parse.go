@@ -318,12 +318,29 @@ func (p *Parser) typedMap(t *ParsedTdu, keyType, valueType Tru, depth int) (any,
 }
 
 func (p *Parser) typedTuple(t *ParsedTdu, subTypes []Tru, depth int) (any, error) {
+	return p.typedTupleWith(t, subTypes, depth, nil)
+}
+
+// typedTupleWith reads a tuple; with onHead, an element that is a head in its complete typed
+// form is what onHead returns for it, unconverted (docs/tensor-arguments.md, position 6 and 8).
+func (p *Parser) typedTupleWith(t *ParsedTdu, subTypes []Tru, depth int, onHead headReader) (any, error) {
 	out := TypedTuple{Types: subTypes, Values: make([]any, 0, len(subTypes))}
 	offset, ends := t.PayloadOffset, t.PayloadOffset+t.PayloadLength
-	for _, sub := range subTypes {
+	for i, sub := range subTypes {
 		current, err := p.child(t.Data, offset, ends)
 		if err != nil {
 			return nil, err
+		}
+		if onHead != nil {
+			head, isHead, err := ReadTensorHead(current)
+			if err != nil {
+				return nil, err
+			}
+			if isHead {
+				out.Values = append(out.Values, onHead(head, i))
+				offset += current.TotalLength
+				continue
+			}
 		}
 		if current.Identifier == IDTypeOfTarget {
 			implied(current, sub)
@@ -374,6 +391,12 @@ func (p *Parser) tensor(t *ParsedTdu, tru TensorType) (any, error) {
 		return nil, parseErr("A tensor value needs a descriptor with a fixed rank and fixed sizes; received %s.", tru)
 	}
 	length, ok := tru.ContentLength()
+	// A head (a descriptor with elements and no content) outside the positions that read one is
+	// a value that cannot be decoded: a parse error whatever its size, never a reason to refuse
+	// it as too large (docs/tensor-arguments.md, "Where a head is valid").
+	if t.PayloadLength == 0 && (!ok || length > 0) {
+		return nil, parseErr("%s requires %s content bytes; none follow the descriptor.", tru, contentLengthText(tru))
+	}
 	if !ok {
 		return nil, limitErr("Decoded tensor allocation of %s exceeds the %d-byte limit.", tru, p.Limits.MaximumAllocationSize)
 	}
@@ -410,35 +433,70 @@ func (p *Parser) defined(t *ParsedTdu, tru TruTypeDef, depth int) (any, error) {
 }
 
 func (p *Parser) record(t *ParsedTdu, def *TypeDefinition, depth int) (any, error) {
-	if err := ensureCollectionCount(len(def.Properties), p.Limits.MaximumCollectionItems); err != nil {
+	values, _, err := p.recordValues(t, def, depth, nil)
+	if err != nil {
 		return nil, err
 	}
+	return p.BuildRecord(def, values)
+}
+
+// recordValues reads the values of a record's properties. With onHead, a property whose value
+// is a head in its complete typed form is what onHead returns for it (docs/tensor-arguments.md,
+// positions 6 and 8); heads says whether there was one.
+func (p *Parser) recordValues(t *ParsedTdu, def *TypeDefinition, depth int, onHead headReader) (values []any, heads bool, err error) {
+	if err := ensureCollectionCount(len(def.Properties), p.Limits.MaximumCollectionItems); err != nil {
+		return nil, false, err
+	}
 	offset, ends := t.PayloadOffset, t.PayloadOffset+t.PayloadLength
-	values := make([]any, 0, len(def.Properties))
+	values = make([]any, 0, len(def.Properties))
 	var previous *ParsedTdu
-	for _, prop := range def.Properties {
+	for i, prop := range def.Properties {
 		current, err := p.child(t.Data, offset, ends)
 		if err != nil {
-			return nil, err
+			return nil, false, err
+		}
+		if onHead != nil {
+			// Read before a short form takes another's type: a head is only ever complete.
+			head, isHead, err := ReadTensorHead(current)
+			if err != nil {
+				return nil, false, err
+			}
+			if isHead {
+				values = append(values, onHead(head, i))
+				heads = true
+				offset += current.TotalLength
+				previous = current
+				continue
+			}
 		}
 		if current.Identifier == IDTypeContinuation && previous != nil {
 			inherit(current, previous)
 		} else if current.Identifier == IDTypeOfTarget {
 			if prop.ValueType == nil {
-				return nil, parseErr("Property '%s' has no declared type for an implied value.", prop.Name)
+				return nil, false, parseErr("Property '%s' has no declared type for an implied value.", prop.Name)
 			}
 			implied(current, prop.ValueType)
 		}
 		v, err := p.decode(current, depth+1)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		values = append(values, v)
 		offset += current.TotalLength
 		previous = current
 	}
 	if offset != ends {
-		return nil, parseErr("Record '%s' has data after its last property.", def.Name)
+		return nil, false, parseErr("Record '%s' has data after its last property.", def.Name)
+	}
+	return values, heads, nil
+}
+
+// BuildRecord is the value of a record of def whose properties hold values, in definition
+// order: a value of its Go type, or a map[string]any when it has none. It finishes a
+// LeasedRecord once its leased values are replaced by tensors.
+func (p *Parser) BuildRecord(def *TypeDefinition, values []any) (any, error) {
+	if len(values) != len(def.Properties) {
+		return nil, parseErr("Record '%s' has %d properties; %d values were given.", def.Name, len(def.Properties), len(values))
 	}
 	if def.GoType == nil {
 		out := make(map[string]any, len(values))

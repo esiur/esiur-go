@@ -123,22 +123,25 @@ func (c *Connection) SetTensorFetchWindow(requests int) {
 }
 
 // chunkBytes is the size of a chunk on this connection: the configured target, and never more
-// than what either side accepts in one value or in half a packet.
+// than what either side accepts in one value, in half a packet or, encrypted, in half a record.
 func (c *Connection) chunkBytes() int64 {
-	bytes := int64(c.TensorChunkSize())
-	bound := func(limit, divisor int) {
-		if limit > 0 && int64(limit/divisor) < bytes {
-			bytes = int64(limit / divisor)
-		}
+	return data.ChunkBytes(c.chunkLimits())
+}
+
+// chunkLimits are what bounds a chunk on this connection: the chunk size, both sides' limits
+// and, on an encrypted session, both sides' record limits (docs/tensor-arguments.md, "Holder:
+// loading a lease").
+func (c *Connection) chunkLimits() data.ChunkLimits {
+	return data.ChunkLimits{
+		ChunkSize:             int64(c.TensorChunkSize()),
+		LocalAllocation:       c.parser.MaximumAllocationSize,
+		RemoteAllocation:      c.RemoteLimit(packet.HeaderMaximumAllocationSize),
+		LocalPacket:           c.parser.MaximumPacketSize,
+		RemotePacket:          c.RemoteLimit(packet.HeaderMaximumPacketSize),
+		Encrypted:             c.IsEncrypted(),
+		LocalEncryptedRecord:  c.parser.MaximumEncryptedRecordSize,
+		RemoteEncryptedRecord: c.RemoteLimit(packet.HeaderMaximumEncryptedRecordSize),
 	}
-	bound(c.parser.MaximumAllocationSize, 1)
-	bound(c.parser.MaximumPacketSize, 2)
-	bound(c.RemoteLimit(packet.HeaderMaximumAllocationSize), 1)
-	bound(c.RemoteLimit(packet.HeaderMaximumPacketSize), 2)
-	if bytes < 1 {
-		bytes = 1
-	}
-	return bytes
 }
 
 // ---- requests ---------------------------------------------------------------------------------
