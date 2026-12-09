@@ -145,7 +145,7 @@ var LeaseErrors = struct {
 	ArgumentRepeated: func(index int) string { return fmt.Sprintf("Argument %d is given twice.", index) },
 	LeaseNotFound:    func(id uint32) string { return fmt.Sprintf("Lease %d is not held on this connection.", id) },
 	LeaseRegion: func(id uint32, head *TensorHead, offset, size []int) string {
-		return fmt.Sprintf("Lease %d is %s and %s.", id, head, DescribeMissingRegion(offset, size))
+		return fmt.Sprintf("Lease %d is %s and %s.", id, head.DescribeWithValues(), DescribeMissingRegion(offset, size))
 	},
 }
 
@@ -350,7 +350,7 @@ func (p *Parser) readLeasesItem(item, previous *ParsedTdu, senderParity uint32) 
 // Decode decodes it, which never reads a head. A head is recognized only in its complete typed
 // form, so current is looked at before a TypeContinuation takes the type of previous.
 func (p *Parser) leasedItem(current, previous *ParsedTdu, depth int, onHead headReader) (any, error) {
-	head, isHead, err := ReadTensorHead(current)
+	head, isHead, err := p.readHead(current, true)
 	if err != nil {
 		return nil, err
 	}
@@ -578,6 +578,12 @@ type leaseScope struct {
 }
 
 func composeHead(c *Composer, head *TensorHead) *ctdu {
+	// A ragged head: its ragged descriptor and its offsets (docs/tensor-ragged.md, "Heads").
+	if head.Ragged != nil {
+		t := c.make(IDTyped, offsetBytesOf(head.Ragged.Offsets), head.Ragged.Descriptor)
+		t.head = true
+		return t
+	}
 	// The descriptor of the tensor and no elements.
 	t := c.make(IDTyped, nil, head.Type())
 	t.head = true
@@ -764,39 +770,83 @@ type LeaseChoiceLimits struct {
 // the earlier first among equals. A tensor without elements (0 bytes) is never leased.
 // byteLengths are the bytes of the elements of each tensor, in byte order.
 func ChooseLeases(byteLengths []int64, limits LeaseChoiceLimits) []bool {
+	return PlanLeases(byteLengths, nil, limits).Leased
+}
+
+// LeasePlan is what PlanLeases decides: which items are leased, and whether sender rule 6
+// refuses the message.
+type LeasePlan struct {
+	Leased  []bool
+	Refused bool
+}
+
+// PlanLeases is ChooseLeases with ragged values (docs/tensor-ragged.md, "Leases"). An item is a
+// tensor (offsetBytes 0) or a ragged value: byteLengths its element bytes, what a lease moves,
+// and offsetBytes the bytes of its offsets, which stay inline when it is leased. Rules 1 to 3,
+// and the largest-first order of rule 2, use the content length, the sum of the two; an item
+// without elements is passed over by them and its offsets count as inline.
+//
+// Rule 6 refuses the message when one item's offsets are above the smaller of the peer's
+// MaximumAllocationSize and half its MaximumPacketSize, or when rule 2 has leased every item with
+// elements and the offsets left inline still pass half the packet limit. AlreadyInline takes
+// part in rule 2 and not in rule 6, which counts the offsets alone. offsetBytes is nil when every
+// item is a tensor.
+func PlanLeases(byteLengths, offsetBytes []int64, limits LeaseChoiceLimits) LeasePlan {
+	allocation, packet, inlineLimit := limits.MaximumAllocationSize, limits.MaximumPacketSize, limits.InlineTensorLimit
+	half := packet / 2
 	leased := make([]bool, len(byteLengths))
-	type inlineTensor struct {
+	offsetsOf := func(index int) int64 {
+		if index < len(offsetBytes) {
+			return offsetBytes[index]
+		}
+		return 0
+	}
+
+	// Rule 6, its first half: offsets that no packet carries.
+	offsetsTotal := int64(0)
+	for index := range byteLengths {
+		offsets := offsetsOf(index)
+		offsetsTotal += offsets
+		if (allocation > 0 && offsets > allocation) || (packet > 0 && offsets > half) {
+			return LeasePlan{Leased: leased, Refused: true}
+		}
+	}
+
+	type inlineItem struct {
 		index int
 		bytes int64
 	}
-	var inline []inlineTensor
+	var inline []inlineItem
 	total := limits.AlreadyInline
-	for index, bytes := range byteLengths {
-		if bytes <= 0 {
+	for index, elements := range byteLengths {
+		offsets := offsetsOf(index)
+		if elements <= 0 {
+			total += offsets
 			continue
 		}
-		if (limits.MaximumAllocationSize > 0 && bytes > limits.MaximumAllocationSize) ||
-			(limits.InlineTensorLimit > 0 && bytes > limits.InlineTensorLimit) {
+		bytes := elements + offsets
+		if (allocation > 0 && bytes > allocation) || (inlineLimit > 0 && bytes > inlineLimit) {
 			leased[index] = true
+			total += offsets
 			continue
 		}
-		inline = append(inline, inlineTensor{index, bytes})
+		inline = append(inline, inlineItem{index, bytes})
 		total += bytes
 	}
-	half := limits.MaximumPacketSize / 2
-	if len(inline) == 0 || limits.MaximumPacketSize <= 0 || total <= half {
-		return leased
+	if packet <= 0 || total <= half {
+		return LeasePlan{Leased: leased}
 	}
 	// Largest first; among equals the earlier, as a stable sort leaves them.
 	sort.SliceStable(inline, func(a, b int) bool { return inline[a].bytes > inline[b].bytes })
-	for _, t := range inline {
-		leased[t.index] = true
-		total -= t.bytes
+	for _, item := range inline {
+		leased[item.index] = true
+		total -= item.bytes - offsetsOf(item.index)
 		if total <= half {
-			break
+			return LeasePlan{Leased: leased}
 		}
 	}
-	return leased
+	// Rule 6, its second half: everything with elements is leased and the offsets still pass half.
+	return LeasePlan{Leased: leased, Refused: offsetsTotal > half}
 }
 
 // ---- chunks -------------------------------------------------------------------------------
@@ -938,6 +988,11 @@ func ReadRegionReply(value any) (uint64, AnyTensor, error) {
 	items, ok := value.([]any)
 	if !ok || len(items) < 2 {
 		return 0, nil, callValueErr("The reply to a region read carried no tensor.")
+	}
+	// A ragged value decodes and is refused before the region is looked at
+	// (docs/tensor-ragged.md, "Heads").
+	if ragged := AsRagged(items[1]); ragged != nil {
+		return 0, nil, RaggedRegionValueError(ragged)
 	}
 	region, ok := items[1].(AnyTensor)
 	if !ok || region == nil || region.isNil() {

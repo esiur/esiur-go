@@ -109,6 +109,21 @@
   | `Int16[4M]` (8 MiB) | 2 495 µs | 873 µs | 484 µs |
 
   The rest of "After" is the zeroing that `make` does before the copy.
+- **Ragged tensors** (workstream C of `docs/ml-roadmap.md` and `docs/tensor-ragged.md` of
+  esiur-dotnet). A batch whose rows have different lengths: a new TRU `0x4A`
+  (`data.RaggedType`, `Ragged<Int32>[*,~,768]`, `data.T.Ragged` and `data.T.AnyRagged`), with a
+  size per uniform dimension and `data.RaggedDim` (`~`) per ragged one, never dimension 0. The
+  value is `*data.RaggedTensor[E]` (`Shape`, one offset list per ragged dimension, and a values
+  tensor; `data.AnyRaggedTensor` erased), built with `NewRaggedTensor` or `RaggedFromRows` and
+  checked on receipt and before it is sent. A ragged property is declared with the tag
+  `tensor:"[*,~]"`; it travels inline or as a head that carries its offsets, a region of it is a
+  region of its values tensor, and `RemoteResource.GetRows` and `SetRows` read and write rows by
+  the offsets the proxy holds (`SetRows` keeps the row lengths and writes with the age held as
+  `Base`; `GetRows` reads again, at most `ep.RowsRetries` times, when the offsets change under
+  it). Ragged arguments and results are leased like tensors, the offsets inline with the head,
+  and taken as `*ep.RaggedLease[E]` by the handle API. A ragged value is refused as the `Value` of
+  a region with `ParseError`. Part of the protocol version 2 baseline: a peer from an earlier
+  preview rejects it.
 
 ## v0.2.0-rc.1
 

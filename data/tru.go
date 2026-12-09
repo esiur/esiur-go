@@ -57,6 +57,9 @@ const (
 	TruTypedList TruIdentifier = 0x48
 	// TruTensor is followed by an element type, a rank and the sizes (see TensorType).
 	TruTensor TruIdentifier = 0x49
+	// TruRagged is followed by an element type, a rank and the sizes, one of which at least is
+	// ragged (see RaggedType).
+	TruRagged TruIdentifier = 0x4A
 
 	TruTuple2   TruIdentifier = 0x50
 	TruTypedMap TruIdentifier = 0x51
@@ -76,7 +79,7 @@ var truNames = map[TruIdentifier]string{
 	TruList: "List", TruMap: "Map", TruTypedList: "TypedList", TruTypedMap: "TypedMap",
 	TruTuple2: "Tuple2", TruTuple3: "Tuple3", TruTuple4: "Tuple4", TruTuple5: "Tuple5",
 	TruTuple6: "Tuple6", TruTuple7: "Tuple7", TruFloat16: "Float16", TruBFloat16: "BFloat16",
-	TruFloat8E4M3: "Float8E4M3", TruFloat8E5M2: "Float8E5M2", TruTensor: "Tensor",
+	TruFloat8E4M3: "Float8E4M3", TruFloat8E5M2: "Float8E5M2", TruTensor: "Tensor", TruRagged: "Ragged",
 }
 
 // tensorOnly is the identifiers that are valid only as the element type of a tensor: never a TRU
@@ -321,6 +324,9 @@ func parseTru(data []byte, offset, ends, depth, maxDepth int) (Tru, int, error) 
 	// A tensor has bytes after its sub-type, so it is read before the general composite rule.
 	if id == TruTensor {
 		return parseTensorType(data, start, ends, nullable, depth, maxDepth)
+	}
+	if id == TruRagged {
+		return parseRaggedType(data, start, ends, nullable, depth, maxDepth)
 	}
 
 	subCount := int((header >> 3) & 0x7)

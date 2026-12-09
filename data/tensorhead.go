@@ -17,6 +17,10 @@ type TensorHead struct {
 	Element TruIdentifier
 	// Shape is the size of each dimension.
 	Shape []int
+	// Ragged, for the head of a ragged value, is its descriptor and its offsets; Element and
+	// Shape are then those of its values tensor, which a load reads (docs/tensor-ragged.md,
+	// "Heads"). nil for the head of a tensor.
+	Ragged *RaggedHead
 }
 
 // NewTensorHead builds the head of a tensor of element with the given shape. A tensor without
@@ -82,14 +86,49 @@ func (h *TensorHead) ByteLength() int64 { return h.Len() * int64(TensorElementSi
 // Type is the descriptor of the tensor: its element type and its shape, every size fixed.
 func (h *TensorHead) Type() TensorType { return TensorType{Element: h.Element, Sizes: h.Shape} }
 
-// String is the descriptor as every Esiur library writes it: Tensor<Float32>[2,3].
-func (h *TensorHead) String() string { return h.Type().String() }
+// String is the descriptor as every Esiur library writes it: Tensor<Float32>[2,3], or for the
+// head of a ragged value its ragged descriptor, Ragged<Float32>[2,~,1024].
+func (h *TensorHead) String() string {
+	if h.Ragged != nil {
+		return h.Ragged.Descriptor.String()
+	}
+	return h.Type().String()
+}
+
+// DescribeWithValues names the head as a region message does: the descriptor of a tensor, and
+// for a ragged value "Ragged<Float32>[2,~,1024] with values Tensor<Float32>[4000,1024]".
+func (h *TensorHead) DescribeWithValues() string {
+	if h.Ragged != nil {
+		return h.Ragged.Descriptor.String() + " with values " + h.Type().String()
+	}
+	return h.Type().String()
+}
+
+// ContentLength is the content length of the head's TDU: 0 for a tensor head, the bytes of the
+// offsets for a ragged one.
+func (h *TensorHead) ContentLength() int {
+	if h.Ragged != nil {
+		return h.Ragged.ContentLength()
+	}
+	return 0
+}
 
 // ReadTensorHead reads a head from a parsed TDU: a tensor with every size fixed and at least one
-// element, and no content. It reports false for every other TDU. The caller decides whether the
-// position allows a head.
-func ReadTensorHead(tdu *ParsedTdu) (*TensorHead, bool, error) {
-	if tdu == nil || tdu.PayloadLength != 0 || tdu.Identifier != IDTyped {
+// element, and no content; and, where allowRagged, a ragged value whose content is its offsets
+// alone, with at least one element. It reports false for every other TDU. The caller decides
+// whether the position allows a head; allowRagged is false for the Value of a region
+// notification and the reply to a region read (docs/tensor-ragged.md, "Implementation notes").
+func ReadTensorHead(tdu *ParsedTdu, allowRagged bool) (*TensorHead, bool, error) {
+	if tdu == nil || tdu.Identifier != IDTyped {
+		return nil, false, nil
+	}
+	if ragged, ok := tdu.Metadata.(RaggedType); ok {
+		if !allowRagged {
+			return nil, false, nil
+		}
+		return readRaggedHead(tdu, ragged)
+	}
+	if tdu.PayloadLength != 0 {
 		return nil, false, nil
 	}
 	descriptor, ok := tdu.Metadata.(TensorType)
@@ -112,12 +151,27 @@ func ReadTensorHead(tdu *ParsedTdu) (*TensorHead, bool, error) {
 // DescribeTensorMismatch does for a tensor. It is empty when the head is accepted and when the
 // declaration is not a tensor.
 func DescribeHeadMismatch(declared Tru, head *TensorHead) string {
-	d, ok := declared.(TensorType)
-	if !ok || head == nil || d.Accepts(head.Type()) {
+	if head == nil {
 		return ""
 	}
-	d.IsNullable = false
-	return "is declared " + d.String() + " and cannot hold " + head.String() + "."
+	var name string
+	switch d := declared.(type) {
+	case TensorType:
+		if head.Ragged == nil && d.Accepts(head.Type()) {
+			return ""
+		}
+		d.IsNullable = false
+		name = d.String()
+	case RaggedType:
+		if head.Ragged != nil && d.Accepts(head.Ragged.Descriptor) {
+			return ""
+		}
+		d.IsNullable = false
+		name = d.String()
+	default:
+		return ""
+	}
+	return "is declared " + name + " and cannot hold " + head.String() + "."
 }
 
 // TensorByteLength is the number of bytes of the elements of a tensor; 0 for no tensor.
@@ -194,7 +248,27 @@ func (p *Parser) ParseStateAt(data []byte, offset int) (any, int, error) {
 }
 
 func (p *Parser) decodeState(tdu *ParsedTdu, depth int) (any, error) {
-	head, isHead, err := ReadTensorHead(tdu)
+	return p.decodeHeadOr(tdu, depth, true)
+}
+
+// readHead is ReadTensorHead with this parser's allocation limit on the offsets a ragged head
+// carries: the content length is checked before an offset is read or copied
+// (docs/tensor-ragged.md, "Heads"), head or not.
+func (p *Parser) readHead(tdu *ParsedTdu, allowRagged bool) (*TensorHead, bool, error) {
+	if tdu != nil && allowRagged && tdu.Identifier == IDTyped && tdu.PayloadLength != 0 {
+		if ragged, isRagged := tdu.Metadata.(RaggedType); isRagged && ragged.IsFixed() {
+			if err := ensureAllocation(tdu.PayloadLength, p.Limits.MaximumAllocationSize, "ragged tensor head"); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	return ReadTensorHead(tdu, allowRagged)
+}
+
+// decodeHeadOr decodes a value where a head may be: a head as a *TensorHead (a ragged one only
+// where allowRagged), anything else as decode does.
+func (p *Parser) decodeHeadOr(tdu *ParsedTdu, depth int, allowRagged bool) (any, error) {
+	head, isHead, err := p.readHead(tdu, allowRagged)
 	if err != nil {
 		return nil, err
 	}
@@ -248,8 +322,20 @@ func (p *Parser) DecodeListWithState(tdu *ParsedTdu, stateAt int) (any, error) {
 // the notification and keep the connection; so is a head before the value, which is never
 // valid there. Items after the value belong to a later version;
 // they are not decoded. withState reads the value as the state of a property, where a tensor
-// head is valid.
+// head is valid; DecodeRegionNotificationList reads it as the Value of a region, where a ragged
+// head is not.
 func (p *Parser) DecodeNotificationList(tdu *ParsedTdu, valueAt int, withState bool) (items []any, valueErr, err error) {
+	return p.decodeNotificationList(tdu, valueAt, withState, true)
+}
+
+// DecodeRegionNotificationList is DecodeNotificationList for a PropertyRegionModified: its
+// value, item valueAt, may be a tensor head, never a ragged one (docs/tensor-ragged.md,
+// "Heads").
+func (p *Parser) DecodeRegionNotificationList(tdu *ParsedTdu, valueAt int) (items []any, valueErr, err error) {
+	return p.decodeNotificationList(tdu, valueAt, true, false)
+}
+
+func (p *Parser) decodeNotificationList(tdu *ParsedTdu, valueAt int, withState, allowRagged bool) (items []any, valueErr, err error) {
 	if tdu.Class != TduDynamic || tdu.Identifier != IDList {
 		return nil, nil, parseErr("A notification carries a list.")
 	}
@@ -271,14 +357,16 @@ func (p *Parser) DecodeNotificationList(tdu *ParsedTdu, valueAt int, withState b
 		}
 		var v any
 		if isValue && withState {
-			v, err = p.decodeState(current, 1)
+			v, err = p.decodeHeadOr(current, 1, allowRagged)
 		} else {
 			v, err = p.decode(current, 1)
 		}
 		if err != nil {
 			// A head before the value is a value that cannot be decoded too: the notification is
 			// dropped, never a reason to close (docs/tensor-arguments.md, "Where a head is valid").
-			if _, isHead, _ := ReadTensorHead(current); isValue || isHead {
+			// The head is read under the allocation limit, its offsets never copied above it; a
+			// ragged content above the limit may be a head and is dropped as one.
+			if _, isHead, headErr := p.readHead(current, true); isValue || isHead || headErr != nil {
 				return items, err, nil
 			}
 			return nil, nil, err

@@ -278,9 +278,11 @@ func (h *hostedSession) attach(callbackID uint32, tdu *data.ParsedTdu) error {
 		for index := range values {
 			values[index] = instance.ValueOf(index)
 		}
-		h.applyHeads(values)
 		var snapshot []byte
-		if snapshot, err = h.composeSnapshot(instance, values); err == nil {
+		if err = h.applyHeads(values); err == nil {
+			snapshot, err = h.composeSnapshot(instance, values)
+		}
+		if err == nil {
 			err = h.conn.SendReply(packet.ReplyCompleted, callbackID,
 				instance.Type.ID, cursor.Generation[:], cursor.Revision, instance.Link(), uint8(0), snapshot)
 		}
@@ -330,7 +332,7 @@ func (h *hostedSession) watch(id uint32, instance *resource.Instance) {
 				regionValues(change.BaseAge, *change.Region)...)
 			return
 		}
-		h.notifyProperty(packet.PropertyModified, id, change, data.AsTensor(change.Value), change.Value)
+		h.notifyProperty(packet.PropertyModified, id, change, change.Value, change.Value)
 	})
 	stopEvent := instance.OnEventOccurred(func(o resource.EventOccurred) {
 		event := instance.Type.Events[o.Index]

@@ -232,7 +232,7 @@ func isLeasable(value any) bool {
 		rv := reflect.ValueOf(handle)
 		return rv.Kind() != reflect.Pointer || !rv.IsNil()
 	}
-	return data.AsTensor(value) != nil
+	return data.AsTensor(value) != nil || data.AsRagged(value) != nil
 }
 
 func samePositions(value any) leasePositions {
@@ -358,14 +358,20 @@ func (c *Connection) loadForeignHandles(ctx context.Context, values []any) ([]an
 	}
 	type outcome struct {
 		slot   *leaseSlot
-		tensor data.AnyTensor
+		tensor any
 		err    error
 	}
 	results := make(chan outcome, len(loads))
 	for _, slot := range loads {
 		go func(slot *leaseSlot) {
-			tensor, err := slot.value.(AnyTensorLease).LoadTensor(ctx, nil)
-			results <- outcome{slot, tensor, err}
+			handle := slot.value.(AnyTensorLease)
+			tensor, err := handle.LoadTensor(ctx, nil)
+			var value any
+			if err == nil {
+				// A ragged handle is sent as the ragged value it stands for.
+				value, err = wholeOf(handle.held(), tensor)
+			}
+			results <- outcome{slot, value, err}
 		}(slot)
 	}
 	var failure error
@@ -402,9 +408,10 @@ func (c *Connection) loadForeignHandles(ctx context.Context, values []any) ([]an
 // ids registered and the handles returned to their owner.
 func (c *Connection) prepareLeases(values []any, call any) ([]any, []uint32, []AnyTensorLease, error) {
 	positions := make([]leasePositions, len(values))
+	// A candidate is a tensor or a ragged value (docs/tensor-ragged.md, "Leases").
 	type candidate struct {
 		slot   *leaseSlot
-		tensor data.AnyTensor
+		tensor any
 	}
 	var tensors []candidate
 	var returned []AnyTensorLease
@@ -413,12 +420,12 @@ func (c *Connection) prepareLeases(values []any, call any) ([]any, []uint32, []A
 		for _, slot := range positions[i].slots {
 			handle, isHandle := slot.value.(AnyTensorLease)
 			if !isHandle {
-				tensors = append(tensors, candidate{slot, data.AsTensor(slot.value)})
+				tensors = append(tensors, candidate{slot, slot.value})
 				continue
 			}
 			record := handle.held()
 			if record.local {
-				tensors = append(tensors, candidate{slot, record.owner.loadedCopy(record)})
+				tensors = append(tensors, candidate{slot, record.owner.loadedValue(record)})
 				continue
 			}
 			if handle.IsDead() {
@@ -435,7 +442,7 @@ func (c *Connection) prepareLeases(values []any, call any) ([]any, []uint32, []A
 				continue
 			}
 			// A handle released or ended here, or one of another connection: its loaded copy.
-			copy := record.owner.loadedCopy(record)
+			copy := record.owner.loadedValue(record)
 			if copy == nil {
 				state := "ended"
 				if handle.IsReleased() {
@@ -447,16 +454,28 @@ func (c *Connection) prepareLeases(values []any, call any) ([]any, []uint32, []A
 		}
 	}
 
+	// A ragged value is sized by its content length; its offsets stay inline when it is leased,
+	// and so do those of a handle returned to its owner (sender rules 1 to 6).
 	lengths := make([]int64, len(tensors))
+	offsets := make([]int64, len(tensors), len(tensors)+len(returned))
 	for i, t := range tensors {
-		lengths[i] = data.TensorByteLength(t.tensor)
+		lengths[i], offsets[i] = data.ValueSizes(t.tensor)
 	}
-	leased := data.ChooseLeases(lengths, data.LeaseChoiceLimits{
+	for _, handle := range returned {
+		lengths = append(lengths, 0)
+		_, returnedOffsets := data.ValueSizes(handle.Head())
+		offsets = append(offsets, returnedOffsets)
+	}
+	plan := data.PlanLeases(lengths, offsets, data.LeaseChoiceLimits{
 		MaximumAllocationSize: int64(c.RemoteLimit(packet.HeaderMaximumAllocationSize)),
 		MaximumPacketSize:     int64(c.RemoteLimit(packet.HeaderMaximumPacketSize)),
 		InlineTensorLimit:     c.InlineTensorLimit(),
 	})
-	var sources []data.AnyTensor
+	if plan.Refused {
+		return nil, nil, nil, leaseLimitError("The offsets of the ragged values of the message pass the peer's limits, whatever is leased.")
+	}
+	leased := plan.Leased
+	var sources []any
 	var targets []*leaseSlot
 	for i, t := range tensors {
 		if leased[i] {
@@ -474,7 +493,7 @@ func (c *Connection) prepareLeases(values []any, call any) ([]any, []uint32, []A
 		}
 	}
 	for i, slot := range targets {
-		ref, err := data.NewLeaseRef(ids[i], data.HeadOf(sources[i]))
+		ref, err := data.NewLeaseRef(ids[i], data.HeadOfValue(sources[i]))
 		if err != nil {
 			c.leases.endOwnedLeases(ids, false, nil)
 			return nil, nil, nil, err
@@ -968,8 +987,13 @@ func (h *hostedSession) bindCall(ctx context.Context, callbackID uint32, functio
 		if !function.LeaseParameter(i) {
 			continue
 		}
-		tensor := data.AsTensor(arg)
-		if tensor == nil {
+		// A tensor, or a ragged value for a *RaggedLease[E] parameter.
+		var tensor any
+		if ragged := data.AsRagged(arg); ragged != nil {
+			tensor = ragged
+		} else if dense := data.AsTensor(arg); dense != nil {
+			tensor = dense
+		} else {
 			continue
 		}
 		if i < len(function.Arguments) {

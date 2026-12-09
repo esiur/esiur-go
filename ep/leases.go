@@ -113,9 +113,13 @@ func sameExtents(a, b []int) bool {
 
 // ownedLease is a lease this side owns.
 type ownedLease struct {
-	id     uint32
-	head   *data.TensorHead
+	id   uint32
+	head *data.TensorHead
+	// tensor is what reads are served from: the tensor, or the values tensor of a ragged value.
 	tensor data.AnyTensor
+	// value is what was leased, the tensor or the ragged value: what a return to owner gives
+	// back (docs/tensor-ragged.md, "Leases").
+	value any
 	// call is what an argument lease belongs to; nil for a result lease, which has an idle
 	// deadline.
 	call any
@@ -420,19 +424,26 @@ func (t *leaseTables) isSession(token *leaseSession) (is bool) {
 // the warehouse's MaximumLeasedBytes is an error that errors.Is data.ErrLimit (a node answers
 // Execution ParserLimitExceeded, a caller fails with Management ParserLimitExceeded); a closed
 // connection is Management TransferFailed.
-func (t *leaseTables) registerOwnedLeases(sources []data.AnyTensor, call any) ([]uint32, error) {
+//
+// A source is a tensor or a ragged value. A ragged value's lease serves its values tensor, its
+// head carries the offsets, and it is counted by its content length (docs/tensor-ragged.md,
+// "Leases").
+func (t *leaseTables) registerOwnedLeases(sources []any, call any) ([]uint32, error) {
 	c := t.c
 	heads := make([]*data.TensorHead, len(sources))
+	contents := make([]int64, len(sources))
 	for i, source := range sources {
-		if heads[i] = data.HeadOf(source); heads[i] == nil {
+		if heads[i] = data.HeadOfValue(source); heads[i] == nil {
 			return nil, errors.New("A lease serves a tensor with at least one element.")
 		}
+		elements, offsets := data.ValueSizes(source)
+		contents[i] = elements + offsets
 	}
 	idle := call == nil
 	bytes, counted := int64(0), 0
 	if idle {
-		for _, head := range heads {
-			bytes += head.ByteLength()
+		for _, content := range contents {
+			bytes += content
 			counted++
 		}
 	}
@@ -441,7 +452,7 @@ func (t *leaseTables) registerOwnedLeases(sources []data.AnyTensor, call any) ([
 	// Every bound is checked before any copy: a lease that will be refused costs no copy. A copy is
 	// made once, when the lease is created, and every copy before any table changes; the bounds
 	// are checked again, and the process bound reserved, once the copies are made.
-	tensors := append([]data.AnyTensor(nil), sources...)
+	values := append([]any(nil), sources...)
 	if c.LeaseSettings().LeaseCopies {
 		c.mu.Lock()
 		err := t.checkLeaseBoundsLocked(bytes, counted)
@@ -455,7 +466,13 @@ func (t *leaseTables) registerOwnedLeases(sources []data.AnyTensor, call any) ([
 			return nil, err
 		}
 		for i, source := range sources {
-			tensors[i] = source.Clone()
+			if ragged := data.AsRagged(source); ragged != nil {
+				values[i] = ragged.Clone()
+				// The head carries the offsets: the copy's, which the caller cannot change.
+				heads[i] = data.RaggedHeadOf(values[i].(data.AnyRaggedTensor))
+			} else {
+				values[i] = data.AsTensor(source).Clone()
+			}
 		}
 	}
 
@@ -485,9 +502,10 @@ func (t *leaseTables) registerOwnedLeases(sources []data.AnyTensor, call any) ([
 			}
 			return nil, err
 		}
-		lease := &ownedLease{id: id, head: heads[i], tensor: tensors[i], call: call, counted: idle}
+		tensor, _ := data.ValuesOf(values[i])
+		lease := &ownedLease{id: id, head: heads[i], tensor: tensor, value: values[i], call: call, counted: idle}
 		if idle {
-			lease.bytes = heads[i].ByteLength()
+			lease.bytes = contents[i]
 		}
 		t.owned[id] = lease
 		t.leasedBytes += lease.bytes
@@ -586,10 +604,10 @@ func (t *leaseTables) ownedLeaseRef(id uint32) (*data.LeaseRef, error) {
 	return data.NewLeaseRef(lease.id, lease.head)
 }
 
-// resolveReturned is the tensor of a live lease this side owns, named by a message as a return
-// to owner. Its idle deadline starts again. nil when the lease is not live, which fails the
-// message with TransferFailed.
-func (t *leaseTables) resolveReturned(id uint32) data.AnyTensor {
+// resolveReturned is the tensor, or the ragged value, of a live lease this side owns, named by a
+// message as a return to owner. Its idle deadline starts again. nil when the lease is not live,
+// which fails the message with TransferFailed.
+func (t *leaseTables) resolveReturned(id uint32) any {
 	t.c.mu.Lock()
 	defer t.c.mu.Unlock()
 	lease := t.owned[id]
@@ -597,7 +615,7 @@ func (t *leaseTables) resolveReturned(id uint32) data.AnyTensor {
 		return nil
 	}
 	t.touchLocked(lease)
-	return lease.tensor
+	return lease.value
 }
 
 // nameInCall marks leases this side owns as named by a call in progress: they are not idle until
@@ -1005,15 +1023,19 @@ func (t *leaseTables) isSessionHandle(handle AnyTensorLease) bool {
 	return record.owner == t && record.session == t.session && !record.session.ended && !record.local
 }
 
-// localHandle is a handle over a tensor this side has, for a parameter that declares one: an
-// inline argument (id 0), or a lease of this side returned to it. It is loaded, reads nothing,
-// and releasing it sends nothing.
-func (t *leaseTables) localHandle(id uint32, tensor data.AnyTensor) AnyTensorLease {
-	head := data.HeadOf(tensor)
+// localHandle is a handle over a tensor or a ragged value this side has, for a parameter that
+// declares one: an inline argument (id 0), or a lease of this side returned to it. It is loaded,
+// reads nothing, and releasing it sends nothing.
+func (t *leaseTables) localHandle(id uint32, value any) AnyTensorLease {
+	tensor, _ := data.ValuesOf(value)
+	head := data.HeadOfValue(value)
 	if head == nil {
 		// A tensor without elements has no head; the handle still says its type.
 		descriptor := tensor.Type()
 		head = &data.TensorHead{Element: descriptor.Element, Shape: append([]int{}, descriptor.Sizes...)}
+		if ragged := data.AsRagged(value); ragged != nil {
+			head.Ragged = &data.RaggedHead{Descriptor: ragged.Type().WithNullable(false).(data.RaggedType), Offsets: ragged.OffsetLists()}
+		}
 	}
 	t.c.mu.Lock()
 	session := t.session
@@ -1024,10 +1046,35 @@ func (t *leaseTables) localHandle(id uint32, tensor data.AnyTensor) AnyTensorLea
 	})
 }
 
-// loadedCopy is the whole tensor of a handle once it is loaded; nil before.
+// loadedCopy is the whole tensor of a handle once it is loaded, the values tensor of a ragged
+// head; nil before.
 func (t *leaseTables) loadedCopy(record *heldRecord) (loaded data.AnyTensor) {
 	t.locked(func() { loaded = record.loaded })
 	return
+}
+
+// loadedValue is what a handle stands for once it is loaded: the tensor, or for a ragged head the
+// ragged value over its values tensor; nil before.
+func (t *leaseTables) loadedValue(record *heldRecord) any {
+	loaded := t.loadedCopy(record)
+	if loaded == nil {
+		return nil
+	}
+	value, err := wholeOf(record, loaded)
+	if err != nil {
+		return nil
+	}
+	return value
+}
+
+// wholeOf is the value of a handle whose tensor was read: the tensor, or for a ragged head the
+// ragged value of its descriptor and offsets over it (docs/tensor-ragged.md, "Leases").
+func wholeOf(record *heldRecord, loaded data.AnyTensor) (any, error) {
+	ragged := record.head.Ragged
+	if ragged == nil {
+		return loaded, nil
+	}
+	return data.RaggedOf(ragged.Descriptor, ragged.Offsets, loaded)
 }
 
 // pinHandles keeps handles from being released while a request that carries them is in flight
@@ -1648,7 +1695,7 @@ func (t *leaseTables) admitWaitingLocked() {
 // MaximumArgumentLoad first, then loaded within the read window. The admission is the caller's
 // to release when the call ends; the handles end with it (endHandles). extraBytes are bytes the
 // call loads besides handles, admitted with them.
-func (t *leaseTables) loadArguments(ctx context.Context, handles []AnyTensorLease, extraBytes int64) ([]data.AnyTensor, *leaseAdmission, error) {
+func (t *leaseTables) loadArguments(ctx context.Context, handles []AnyTensorLease, extraBytes int64) ([]any, *leaseAdmission, error) {
 	bytes := extraBytes
 	for _, handle := range handles {
 		bytes += handle.Head().ByteLength()
@@ -1669,7 +1716,7 @@ func (t *leaseTables) loadArguments(ctx context.Context, handles []AnyTensorLeas
 // above MaximumResultLoad together, nothing is read, every lease is released and the load fails
 // with Management ParserLimitExceeded. Each lease is released as its load completes; a load that
 // fails releases the rest.
-func (t *leaseTables) loadResult(ctx context.Context, handles []AnyTensorLease, extraBytes int64) ([]data.AnyTensor, error) {
+func (t *leaseTables) loadResult(ctx context.Context, handles []AnyTensorLease, extraBytes int64) ([]any, error) {
 	bytes := extraBytes
 	for _, handle := range handles {
 		bytes += handle.Head().ByteLength()
@@ -1682,20 +1729,25 @@ func (t *leaseTables) loadResult(ctx context.Context, handles []AnyTensorLease, 
 	return t.loadEach(ctx, handles, true)
 }
 
-func (t *leaseTables) loadEach(ctx context.Context, handles []AnyTensorLease, release bool) ([]data.AnyTensor, error) {
+// loadEach loads handles: each gives its tensor, or the ragged value of a ragged head.
+func (t *leaseTables) loadEach(ctx context.Context, handles []AnyTensorLease, release bool) ([]any, error) {
 	type outcome struct {
 		index  int
-		tensor data.AnyTensor
+		tensor any
 		err    error
 	}
 	results := make(chan outcome, len(handles))
 	for i, handle := range handles {
 		go func(i int, record *heldRecord) {
 			tensor, err := record.owner.load(ctx, record, nil)
-			results <- outcome{i, tensor, err}
+			var value any
+			if err == nil {
+				value, err = wholeOf(record, tensor)
+			}
+			results <- outcome{i, value, err}
 		}(i, handle.held())
 	}
-	tensors := make([]data.AnyTensor, len(handles))
+	tensors := make([]any, len(handles))
 	for range handles {
 		result := <-results
 		if result.err != nil {
@@ -1801,79 +1853,116 @@ type AnyTensorLease interface {
 // reading it fails with TransferFailed and releasing it sends nothing. The owner's idle timeout
 // ends a result lease nobody releases.
 type TensorLease[E data.TensorElement] struct {
+	leaseHandle
+}
+
+// leaseHandle is what every handle has: the record it reads through.
+type leaseHandle struct {
 	record *heldRecord
 }
 
-// newTensorLease is the handle of a record, of the element type of its head.
+// newTensorLease is the handle of a record, of the element type of its head: a *RaggedLease[E]
+// for a ragged head, a *TensorLease[E] otherwise.
 func newTensorLease(record *heldRecord) AnyTensorLease {
+	if record.head.Ragged != nil {
+		return newRaggedLease(record)
+	}
 	switch record.head.Element {
 	case data.TruBool:
-		return &TensorLease[bool]{record}
+		return &TensorLease[bool]{leaseHandle{record}}
 	case data.TruUInt8:
-		return &TensorLease[uint8]{record}
+		return &TensorLease[uint8]{leaseHandle{record}}
 	case data.TruInt8:
-		return &TensorLease[int8]{record}
+		return &TensorLease[int8]{leaseHandle{record}}
 	case data.TruUInt16:
-		return &TensorLease[uint16]{record}
+		return &TensorLease[uint16]{leaseHandle{record}}
 	case data.TruInt16:
-		return &TensorLease[int16]{record}
+		return &TensorLease[int16]{leaseHandle{record}}
 	case data.TruFloat16:
-		return &TensorLease[data.Float16]{record}
+		return &TensorLease[data.Float16]{leaseHandle{record}}
 	case data.TruBFloat16:
-		return &TensorLease[data.BFloat16]{record}
+		return &TensorLease[data.BFloat16]{leaseHandle{record}}
 	case data.TruFloat8E4M3:
-		return &TensorLease[data.Float8E4M3]{record}
+		return &TensorLease[data.Float8E4M3]{leaseHandle{record}}
 	case data.TruFloat8E5M2:
-		return &TensorLease[data.Float8E5M2]{record}
+		return &TensorLease[data.Float8E5M2]{leaseHandle{record}}
 	case data.TruUInt32:
-		return &TensorLease[uint32]{record}
+		return &TensorLease[uint32]{leaseHandle{record}}
 	case data.TruInt32:
-		return &TensorLease[int32]{record}
+		return &TensorLease[int32]{leaseHandle{record}}
 	case data.TruUInt64:
-		return &TensorLease[uint64]{record}
+		return &TensorLease[uint64]{leaseHandle{record}}
 	case data.TruInt64:
-		return &TensorLease[int64]{record}
+		return &TensorLease[int64]{leaseHandle{record}}
 	case data.TruFloat32:
-		return &TensorLease[float32]{record}
+		return &TensorLease[float32]{leaseHandle{record}}
 	}
-	return &TensorLease[float64]{record}
+	return &TensorLease[float64]{leaseHandle{record}}
 }
 
-func (l *TensorLease[E]) held() *heldRecord { return l.record }
-
-// TensorElement is the element type of the tensor a *TensorLease[E] stands for; it does not use
-// its receiver (data.TensorLeaseType).
-func (*TensorLease[E]) TensorElement() data.TruIdentifier {
-	return (&data.Tensor[E]{}).Type().Element
+func newRaggedLease(record *heldRecord) AnyTensorLease {
+	switch record.head.Element {
+	case data.TruBool:
+		return &RaggedLease[bool]{leaseHandle{record}}
+	case data.TruUInt8:
+		return &RaggedLease[uint8]{leaseHandle{record}}
+	case data.TruInt8:
+		return &RaggedLease[int8]{leaseHandle{record}}
+	case data.TruUInt16:
+		return &RaggedLease[uint16]{leaseHandle{record}}
+	case data.TruInt16:
+		return &RaggedLease[int16]{leaseHandle{record}}
+	case data.TruFloat16:
+		return &RaggedLease[data.Float16]{leaseHandle{record}}
+	case data.TruBFloat16:
+		return &RaggedLease[data.BFloat16]{leaseHandle{record}}
+	case data.TruFloat8E4M3:
+		return &RaggedLease[data.Float8E4M3]{leaseHandle{record}}
+	case data.TruFloat8E5M2:
+		return &RaggedLease[data.Float8E5M2]{leaseHandle{record}}
+	case data.TruUInt32:
+		return &RaggedLease[uint32]{leaseHandle{record}}
+	case data.TruInt32:
+		return &RaggedLease[int32]{leaseHandle{record}}
+	case data.TruUInt64:
+		return &RaggedLease[uint64]{leaseHandle{record}}
+	case data.TruInt64:
+		return &RaggedLease[int64]{leaseHandle{record}}
+	case data.TruFloat32:
+		return &RaggedLease[float32]{leaseHandle{record}}
+	}
+	return &RaggedLease[float64]{leaseHandle{record}}
 }
 
-func (l *TensorLease[E]) LeaseID() uint32         { return l.record.id }
-func (l *TensorLease[E]) Head() *data.TensorHead  { return l.record.head }
-func (l *TensorLease[E]) Connection() *Connection { return l.record.owner.c }
+func (l *leaseHandle) held() *heldRecord { return l.record }
 
-func (l *TensorLease[E]) state() (state heldState, dead bool, code *uint16, loaded bool) {
+func (l *leaseHandle) LeaseID() uint32         { return l.record.id }
+func (l *leaseHandle) Head() *data.TensorHead  { return l.record.head }
+func (l *leaseHandle) Connection() *Connection { return l.record.owner.c }
+
+func (l *leaseHandle) state() (state heldState, dead bool, code *uint16, loaded bool) {
 	l.record.owner.locked(func() {
 		state, dead, code, loaded = l.record.state, l.record.session.ended, l.record.endCode, l.record.loaded != nil
 	})
 	return
 }
 
-func (l *TensorLease[E]) IsDead() bool {
+func (l *leaseHandle) IsDead() bool {
 	_, dead, _, _ := l.state()
 	return dead
 }
 
-func (l *TensorLease[E]) IsReleased() bool {
+func (l *leaseHandle) IsReleased() bool {
 	state, _, _, _ := l.state()
 	return state == heldReleased
 }
 
-func (l *TensorLease[E]) IsEnded() bool {
+func (l *leaseHandle) IsEnded() bool {
 	state, dead, _, _ := l.state()
 	return state == heldEnded || dead
 }
 
-func (l *TensorLease[E]) EndCode() (core.ExceptionCode, bool) {
+func (l *leaseHandle) EndCode() (core.ExceptionCode, bool) {
 	_, _, code, _ := l.state()
 	if code == nil {
 		return 0, false
@@ -1881,9 +1970,34 @@ func (l *TensorLease[E]) EndCode() (core.ExceptionCode, bool) {
 	return core.ExceptionCode(*code), true
 }
 
-func (l *TensorLease[E]) IsLoaded() bool {
+func (l *leaseHandle) IsLoaded() bool {
 	_, _, _, loaded := l.state()
 	return loaded
+}
+
+func (l *leaseHandle) LoadTensor(ctx context.Context, progress func(done, total int64)) (data.AnyTensor, error) {
+	return l.record.owner.load(ctx, l.record, progress)
+}
+
+func (l *leaseHandle) RegionTensor(ctx context.Context, offset, size []int) (data.AnyTensor, error) {
+	return l.record.owner.region(ctx, l.record, offset, size)
+}
+
+// Release ends the lease: the owner may free the tensor. It sends LeaseEnded for a result lease
+// of a live session; an argument lease ends with its call and sends nothing, and so does a
+// handle whose session has closed. A loaded copy stays readable. A handle that a request in
+// flight carries is released when that request ends.
+func (l *leaseHandle) Release() { l.record.owner.releaseRecords([]*heldRecord{l.record}) }
+
+// String is "Lease 2: Tensor<Float32>[2048,1024]".
+func (l *leaseHandle) String() string {
+	return fmt.Sprintf("Lease %d: %s", l.record.id, l.record.head)
+}
+
+// TensorElement is the element type of the tensor a *TensorLease[E] stands for; it does not use
+// its receiver (data.TensorLeaseType).
+func (*TensorLease[E]) TensorElement() data.TruIdentifier {
+	return (&data.Tensor[E]{}).Type().Element
 }
 
 // Load loads the whole tensor, in chunks of the connection's chunk size, in row-major order,
@@ -1908,27 +2022,64 @@ func (l *TensorLease[E]) Region(ctx context.Context, offset, size []int) (*data.
 	return tensor.(*data.Tensor[E]), nil
 }
 
-func (l *TensorLease[E]) LoadTensor(ctx context.Context, progress func(done, total int64)) (data.AnyTensor, error) {
-	return l.record.owner.load(ctx, l.record, progress)
-}
-
-func (l *TensorLease[E]) RegionTensor(ctx context.Context, offset, size []int) (data.AnyTensor, error) {
-	return l.record.owner.region(ctx, l.record, offset, size)
-}
-
-// Release ends the lease: the owner may free the tensor. It sends LeaseEnded for a result lease
-// of a live session; an argument lease ends with its call and sends nothing, and so does a
-// handle whose session has closed. A loaded copy stays readable. A handle that a request in
-// flight carries is released when that request ends.
-func (l *TensorLease[E]) Release() { l.record.owner.releaseRecords([]*heldRecord{l.record}) }
-
-// String is "Lease 2: Tensor<Float32>[2048,1024]".
-func (l *TensorLease[E]) String() string {
-	return fmt.Sprintf("Lease %d: %s", l.record.id, l.record.head)
-}
-
 // TensorLeaseOf is the handle of element type E that handle is; false when it is of another.
 func TensorLeaseOf[E data.TensorElement](handle AnyTensorLease) (*TensorLease[E], bool) {
 	typed, ok := handle.(*TensorLease[E])
+	return typed, ok
+}
+
+// RaggedLease is a ragged value this side holds a lease on (docs/tensor-ragged.md, "Leases"):
+// the head, whose Ragged holds the descriptor and the offsets, and the elements of the values
+// tensor read from the owner on demand. A function that declares a *RaggedLease[E] parameter,
+// or a caller that asks for handles, gets one in place of a loaded ragged value. In a type
+// definition a *RaggedLease[E] is declared as a *data.RaggedTensor[E] is.
+//
+// LoadTensor and RegionTensor read the values tensor; Load gives the ragged value.
+type RaggedLease[E data.TensorElement] struct {
+	leaseHandle
+}
+
+// RaggedElement is the element type of the ragged value a *RaggedLease[E] stands for; it does
+// not use its receiver (data.RaggedLeaseType).
+func (*RaggedLease[E]) RaggedElement() data.TruIdentifier {
+	return (&data.Tensor[E]{}).Type().Element
+}
+
+// Load loads the values tensor, as TensorLease.Load loads a tensor, and gives the ragged value of
+// the head's offsets over it.
+func (l *RaggedLease[E]) Load(ctx context.Context, progress func(done, total int64)) (*data.RaggedTensor[E], error) {
+	value, err := l.LoadRagged(ctx, progress)
+	if err != nil {
+		return nil, err
+	}
+	return value.(*data.RaggedTensor[E]), nil
+}
+
+// LoadRagged is Load, for any element type.
+func (l *RaggedLease[E]) LoadRagged(ctx context.Context, progress func(done, total int64)) (data.AnyRaggedTensor, error) {
+	values, err := l.LoadTensor(ctx, progress)
+	if err != nil {
+		return nil, err
+	}
+	value, err := wholeOf(l.record, values)
+	if err != nil {
+		return nil, err
+	}
+	return value.(data.AnyRaggedTensor), nil
+}
+
+// Region reads a region of the values tensor, as TensorLease.Region does.
+func (l *RaggedLease[E]) Region(ctx context.Context, offset, size []int) (*data.Tensor[E], error) {
+	tensor, err := l.RegionTensor(ctx, offset, size)
+	if err != nil {
+		return nil, err
+	}
+	return tensor.(*data.Tensor[E]), nil
+}
+
+// RaggedLeaseOf is the ragged handle of element type E that handle is; false when it is of another
+// or not ragged.
+func RaggedLeaseOf[E data.TensorElement](handle AnyTensorLease) (*RaggedLease[E], bool) {
+	typed, ok := handle.(*RaggedLease[E])
 	return typed, ok
 }

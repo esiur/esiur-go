@@ -13,7 +13,9 @@ import (
 //
 // A tensor property is a Property[*data.Tensor[E]], such as Property[*data.Tensor[float32]]:
 // the element type is the one of E, and the field's tag declares the shape, `tensor:"[2,3]"`,
-// or `tensor:"[*,768]"` with a free size. Without the tag the property takes any rank.
+// or `tensor:"[*,768]"` with a free size. Without the tag the property takes any rank. A ragged
+// property is a Property[*data.RaggedTensor[E]], whose tag has a ragged dimension,
+// `tensor:"[*,~,768]"` (docs/tensor-ragged.md).
 type Property[T any] struct {
 	mu       sync.RWMutex
 	value    T

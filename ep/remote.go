@@ -55,6 +55,18 @@ type RemoteResource struct {
 	loads       map[int]*tensorLoad
 	loadWaiters map[int][]*loadWaiter
 	keepLoaded  map[int]bool
+	// offsetsCounters counts, for each property, the whole values and heads it received: the
+	// offsets of a ragged property change only with one of them (docs/tensor-ragged.md, "The
+	// offsets counter"). GetRows keys on it.
+	offsetsCounters map[int]uint64
+	// resynchronized are told when a request for the whole state ends: true when it was merged.
+	resynchronized []chan bool
+
+	// Test seams, nil outside tests and read under mu: beforeRowsRead runs before GetRows sends
+	// each region read; dropUpdate drops a whole value of a property as if it never arrived when
+	// it returns true.
+	beforeRowsRead func()
+	dropUpdate     func(index int) bool
 }
 
 func newRemoteResource(c *Connection, id uint32, td *resource.TypeDef, typeID uint64, cursor resource.Cursor, link string, hops int) *RemoteResource {
@@ -66,6 +78,7 @@ func newRemoteResource(c *Connection, id uint32, td *resource.TypeDef, typeID ui
 		subscribed: map[int]bool{}, subscriptionLocks: map[int]*sync.Mutex{}, unsynchronized: map[int]uint64{},
 		heads: map[int]*data.TensorHead{}, loads: map[int]*tensorLoad{},
 		loadWaiters: map[int][]*loadWaiter{}, keepLoaded: map[int]bool{},
+		offsetsCounters: map[int]uint64{},
 	}
 }
 
@@ -380,6 +393,7 @@ func (r *RemoteResource) setSnapshot(index int, age uint64, date time.Time, valu
 		r.heads[index] = head
 		value = nil
 	}
+	r.offsetsCounters[index]++
 	r.values[index] = value
 	r.ages[index] = age
 	r.dates[index] = date
@@ -405,7 +419,7 @@ func (r *RemoteResource) updateProperty(index int, value any, cursor resource.Cu
 	declared := r.typeDef.PropertyAt(index)
 	r.mu.Lock()
 	previous, had := r.propertyCursors[index]
-	if declared == nil || isStale(previous, had, cursor) {
+	if declared == nil || isStale(previous, had, cursor) || (r.dropUpdate != nil && r.dropUpdate(index)) {
 		r.mu.Unlock()
 		return
 	}
@@ -482,12 +496,15 @@ func (r *RemoteResource) updatePropertyRegion(index int, baseAge, offset, value 
 		r.mu.Unlock()
 		return
 	}
+	// A region of a ragged property is a region of its values tensor (docs/tensor-ragged.md,
+	// "Region updates and region writes").
 	head, load := r.heads[index], r.loads[index]
 	var current data.AnyTensor
+	heldRagged := data.AsRagged(r.values[index])
 	if load != nil {
 		current = load.buffer
 	} else if head == nil {
-		current = data.AsTensor(r.values[index])
+		current, _ = data.ValuesOf(r.values[index])
 	}
 	elements := data.AsTensor(value)
 	regionHead, _ := value.(*data.TensorHead)
@@ -535,7 +552,7 @@ func (r *RemoteResource) updatePropertyRegion(index int, baseAge, offset, value 
 		// The elements are fetched in chunks into the tensor held. Until they arrive the copy is
 		// behind in that box.
 		if load == nil {
-			load = &tensorLoad{index: index, buffer: current}
+			load = &tensorLoad{index: index, buffer: current, wrap: rewrapRagged(heldRagged)}
 			r.loads[index] = load
 		}
 		load.pending = append(load.pending, data.PlanBoxChunks(start, regionHead.Shape, whole.ElementSize(), r.conn.chunkBytes())...)
@@ -548,7 +565,13 @@ func (r *RemoteResource) updatePropertyRegion(index int, baseAge, offset, value 
 	change.Value = r.values[index]
 	if current != nil && load == nil {
 		// A new object over the same elements, so that code comparing references sees a change.
-		change.Value = current.SameBuffer()
+		if heldRagged != nil {
+			if wrapped, err := heldRagged.WithValues(current.SameBuffer()); err == nil {
+				change.Value = wrapped
+			}
+		} else {
+			change.Value = current.SameBuffer()
+		}
 	}
 	r.applyPropertyLocked(index, change, cursor, date)
 	if fetch != nil {
@@ -637,6 +660,7 @@ func (r *RemoteResource) mergeResynchronization(state []snapshotEntry, cursor re
 		r.mu.Lock()
 	}
 	r.resynchronizing = false
+	r.tellResynchronizedLocked(true)
 	// The node dropped the event subscriptions with the old attachment.
 	subscribed := r.subscribed
 	r.subscribed = map[int]bool{}
@@ -895,6 +919,7 @@ func (c *Connection) resynchronize(r *RemoteResource) {
 		// The properties stay marked, so the next update that cannot be applied asks again.
 		r.mu.Lock()
 		r.resynchronizing = false
+		r.tellResynchronizedLocked(false)
 		r.mu.Unlock()
 		log.Printf("esiur: could not resynchronize resource %d: %v", r.instanceID, err)
 	}
@@ -1174,7 +1199,8 @@ func (c *Connection) decodeNotification(action uint8, tdu *data.ParsedTdu) (valu
 	case packet.PropertyModified:
 		return c.Parser().DecodeNotificationList(tdu, 5, true)
 	case packet.PropertyRegionModified:
-		return c.Parser().DecodeNotificationList(tdu, 7, true)
+		// The Value of a region is a tensor, or a tensor head; never a ragged head.
+		return c.Parser().DecodeRegionNotificationList(tdu, 7)
 	}
 	return c.Parser().DecodeNotificationList(tdu, 5, false)
 }

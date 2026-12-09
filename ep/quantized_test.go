@@ -421,7 +421,7 @@ func TestTheQuantizedRejectsOfTheFixtureAtEveryMemberBoundary(t *testing.T) {
 			rejectedAtEveryMemberBoundary(t, &e)
 		})
 	}
-	if records != 21 {
+	if records != 22 {
 		t.Fatalf("%d record entries in quantizedRejects", records)
 	}
 }

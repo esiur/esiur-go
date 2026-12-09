@@ -27,7 +27,9 @@ import (
 //	[]T, map[K]V                 Typed (0x80) TypedList<T> / TypedMap<K,V> (keys sorted); a list
 //	                             of Float32 or Float64 is one packed block of little-endian elements
 //	*Tensor[E]                   Typed with a Tensor descriptor, then the elements
-//	*TensorHead                  Typed with a Tensor descriptor and no elements
+//	*RaggedTensor[E]             Typed with a Ragged descriptor, then the offsets and the elements
+//	*TensorHead                  Typed with a Tensor descriptor and no elements, or a Ragged one
+//	                             and the offsets
 //	TypedList/TypedMap/TypedTuple  Typed with the declared metadata
 //	Tru                          TRU (0x82)
 //	IndexedStructure             Typed TypedMap<UInt8, Dynamic>, sparse
@@ -234,6 +236,19 @@ func (c *Composer) value(value any, depth int) *ctdu {
 			}
 		}
 		return c.make(IDTyped, v.Bytes(), v.Type())
+	case AnyRaggedTensor:
+		if v.isNil() {
+			return fixed(IDNull, nil)
+		}
+		if err := v.Validate(); err != nil {
+			panic(composeError{err})
+		}
+		if limit := c.PeerAllocationSize; limit > 0 {
+			if size := v.ContentLength(); size > int64(limit) {
+				panic(composeError{limitErr("Composed ragged tensor would allocate %d bytes at the peer, exceeding its advertised %d-byte limit.", size, limit)})
+			}
+		}
+		return c.make(IDTyped, v.ContentBytes(), v.Type())
 	case *TensorHead:
 		if v == nil {
 			return fixed(IDNull, nil)

@@ -449,6 +449,8 @@ func GoTypeOf(tru Tru, types *TypeRegistry) reflect.Type {
 		}
 	case TensorType:
 		return tensorGoTypes[tt.Element]
+	case RaggedType:
+		return raggedGoTypes[tt.Element]
 	case TruTypeDef:
 		if !tt.Remote {
 			// A well-known definition is found without a registry.
@@ -503,6 +505,13 @@ func TruOf(t reflect.Type, types *TypeRegistry) Tru {
 	if element, ok := TensorLeaseElementOf(t); ok {
 		// A lease handle stands for the tensor it serves: it is declared as that tensor is.
 		return TensorType{Element: element, AnyRank: true}
+	}
+	if element, ok := RaggedElementOf(t); ok {
+		// A *RaggedTensor[E] is declared Ragged<E> of any rank, unless declared.
+		return RaggedType{Element: element, AnyRank: true}
+	}
+	if element, ok := RaggedLeaseElementOf(t); ok {
+		return RaggedType{Element: element, AnyRank: true}
 	}
 	if isResourceType(t) {
 		return T.Resource
@@ -566,4 +575,23 @@ func TensorLeaseElementOf(t reflect.Type) (TruIdentifier, bool) {
 		return 0, false
 	}
 	return reflect.Zero(t).Interface().(TensorLeaseType).TensorElement(), true
+}
+
+// RaggedLeaseType is implemented by a handle type that stands for a ragged value served by a
+// lease (ep.RaggedLease[E], docs/tensor-ragged.md, "Leases"): a parameter of that type is
+// declared Ragged<E> on the wire, as one of type *RaggedTensor[E] is. RaggedElement must not use
+// its receiver, which may be nil.
+type RaggedLeaseType interface {
+	RaggedElement() TruIdentifier
+}
+
+var typeRaggedLease = reflect.TypeOf((*RaggedLeaseType)(nil)).Elem()
+
+// RaggedLeaseElementOf is the element type of a ragged lease handle type
+// (*ep.RaggedLease[int32] is Int32); false for every other type.
+func RaggedLeaseElementOf(t reflect.Type) (TruIdentifier, bool) {
+	if t == nil || t.Kind() != reflect.Pointer || !t.Implements(typeRaggedLease) {
+		return 0, false
+	}
+	return reflect.Zero(t).Interface().(RaggedLeaseType).RaggedElement(), true
 }

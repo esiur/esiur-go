@@ -332,7 +332,7 @@ func (p *Parser) typedTupleWith(t *ParsedTdu, subTypes []Tru, depth int, onHead 
 			return nil, err
 		}
 		if onHead != nil {
-			head, isHead, err := ReadTensorHead(current)
+			head, isHead, err := p.readHead(current, true)
 			if err != nil {
 				return nil, err
 			}
@@ -377,6 +377,8 @@ func (p *Parser) typed(t *ParsedTdu, depth int) (any, error) {
 		return nil, parseErr("Unsupported typed value with TRU identifier 0x%02x.", uint8(tru.Kind))
 	case TensorType:
 		return p.tensor(t, tru)
+	case RaggedType:
+		return p.ragged(t, tru)
 	case TruTypeDef:
 		return p.defined(t, tru, depth)
 	}
@@ -459,7 +461,7 @@ func (p *Parser) recordValues(t *ParsedTdu, def *TypeDefinition, depth int, onHe
 		}
 		if onHead != nil {
 			// Read before a short form takes another's type: a head is only ever complete.
-			head, isHead, err := ReadTensorHead(current)
+			head, isHead, err := p.readHead(current, true)
 			if err != nil {
 				return nil, false, err
 			}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"reflect"
-	"sort"
 
 	"github.com/esiur/esiur-go/core"
 	"github.com/esiur/esiur-go/data"
@@ -24,50 +23,69 @@ import (
 // heads: one that passes the peer's allocation limit or this node's inline limit, and then the
 // largest ones until the tensors left inline are together at most half of the peer's packet
 // limit.
-func (h *hostedSession) applyHeads(values []any) {
-	allocation := int64(h.conn.RemoteLimit(packet.HeaderMaximumAllocationSize))
-	packetLimit := int64(h.conn.RemoteLimit(packet.HeaderMaximumPacketSize))
-	inlineLimit := h.conn.InlineTensorLimit()
-
-	type inlineTensor struct {
-		index int
-		bytes int64
-	}
-	var inline []inlineTensor
-	total := int64(0)
+//
+// A ragged value is sized by its content length and keeps its offsets inline as a head; a reply
+// whose offsets do not fit, whatever is a head, fails to compose with ParserLimitExceeded
+// (docs/tensor-ragged.md, "Properties, heads and loading").
+func (h *hostedSession) applyHeads(values []any) error {
+	elements := make([]int64, len(values))
+	offsets := make([]int64, len(values))
 	for i, value := range values {
-		tensor := data.AsTensor(value)
-		bytes := data.TensorByteLength(tensor)
-		if bytes == 0 {
-			continue
-		}
-		if (allocation > 0 && bytes > allocation) || (inlineLimit > 0 && bytes > inlineLimit) {
-			values[i] = data.HeadOf(tensor)
-			continue
-		}
-		inline = append(inline, inlineTensor{i, bytes})
-		total += bytes
-	}
-	if inline == nil || packetLimit <= 0 || total <= packetLimit/2 {
-		return
-	}
-	sort.SliceStable(inline, func(a, b int) bool { return inline[a].bytes > inline[b].bytes })
-	for _, entry := range inline {
-		values[entry.index] = data.HeadOf(data.AsTensor(values[entry.index]))
-		total -= entry.bytes
-		if total <= packetLimit/2 {
-			break
+		elements[i], offsets[i] = data.ValueSizes(value)
+		if _, isHead := value.(*data.TensorHead); isHead {
+			// A head already has no elements here, and its offsets travel with it.
+			elements[i] = 0
 		}
 	}
+	plan := data.PlanLeases(elements, offsets, data.LeaseChoiceLimits{
+		MaximumAllocationSize: int64(h.conn.RemoteLimit(packet.HeaderMaximumAllocationSize)),
+		MaximumPacketSize:     int64(h.conn.RemoteLimit(packet.HeaderMaximumPacketSize)),
+		InlineTensorLimit:     h.conn.InlineTensorLimit(),
+	})
+	if plan.Refused {
+		return core.ManagementError(core.ParserLimitExceeded,
+			"The offsets of the ragged property values pass the peer's limits, whatever travels as a head.")
+	}
+	for i, head := range plan.Leased {
+		if head {
+			values[i] = data.HeadOfValue(values[i])
+		}
+	}
+	return nil
+}
+
+// offsetsFit reports whether the offsets of a ragged value or head, which travel inline as a
+// head too, fit the peer: at most the smaller of its allocation limit and half its packet limit.
+func (h *hostedSession) offsetsFit(value any) bool {
+	_, offsets := data.ValueSizes(value)
+	if allocation := int64(h.conn.RemoteLimit(packet.HeaderMaximumAllocationSize)); allocation > 0 && offsets > allocation {
+		return false
+	}
+	packetLimit := int64(h.conn.RemoteLimit(packet.HeaderMaximumPacketSize))
+	return !(packetLimit > 0 && offsets > packetLimit/2)
 }
 
 // notifyProperty sends a PropertyModified or a PropertyRegionModified whose last value is
-// elements: a tensor, or a region of one. A peer whose limits the elements pass receives the
-// head in their place, so it learns the revision and reads the elements it wants. A head always
-// fits, so with heads a property is never left out for a peer.
-func (h *hostedSession) notifyProperty(action uint8, id uint32, change resource.PropertyModified, elements data.AnyTensor, values ...any) {
+// elements: a tensor, a region of one or a ragged value. A peer whose limits the elements pass
+// receives the head in their place, so it learns the revision and reads the elements it wants. A
+// tensor head always fits, so with heads a property is never left out for a peer; a ragged value
+// whose offsets do not fit the peer is not sent (docs/tensor-ragged.md, "Limits").
+func (h *hostedSession) notifyProperty(action uint8, id uint32, change resource.PropertyModified, elements any, values ...any) {
 	all := notificationValues(id, change.Cursor, change.RecordedAt, change.Index, values...)
-	bytes := data.TensorByteLength(elements)
+	if !h.offsetsFit(elements) {
+		log.Printf("esiur: did not send a notification of resource %d: the offsets of property %d pass the peer's limits.", id, change.Index)
+		return
+	}
+	// A ragged value is sized by its content length, offsets and elements; one without elements
+	// has no head and travels as it is.
+	elementBytes, offsetBytes := data.ValueSizes(elements)
+	if _, isHead := elements.(*data.TensorHead); isHead {
+		elementBytes = 0
+	}
+	bytes := int64(0)
+	if elementBytes > 0 {
+		bytes = elementBytes + offsetBytes
+	}
 	head := false
 	if bytes > 0 {
 		inlineLimit := h.conn.InlineTensorLimit()
@@ -85,7 +103,7 @@ func (h *hostedSession) notifyProperty(action uint8, id uint32, change resource.
 		}
 	}
 	if head {
-		all[len(all)-1] = data.HeadOf(elements)
+		all[len(all)-1] = data.HeadOfValue(elements)
 		tdu, err = h.conn.ComposeValue(all)
 	}
 	var message []byte
@@ -179,6 +197,11 @@ func (h *hostedSession) setPropertyRegion(callbackID uint32, tdu *data.ParsedTdu
 	if err != nil {
 		return err
 	}
+	// A ragged value decodes, and is refused before the region is looked at; nothing changes
+	// (docs/tensor-ragged.md, "Heads").
+	if ragged := data.AsRagged(values[4]); ragged != nil {
+		return h.conn.SendError(core.Management, callbackID, core.ParseError, data.RaggedRegionValueError(ragged).Error())
+	}
 	r, instance, index, err := h.regionTarget(values)
 	if err != nil {
 		return err
@@ -240,7 +263,7 @@ func (h *hostedSession) getPropertyRegion(callbackID uint32, tdu *data.ParsedTdu
 		return &core.Error{Type: core.Exception, Code: core.ParserLimitExceeded, Message: fmt.Sprintf(
 			"Composed tensor would allocate %d bytes at the peer, exceeding its advertised %d-byte limit.", bytes, allocation)}
 	}
-	if tensor := data.AsTensor(instance.ValueOf(index)); tensor != nil && allocation > 0 && data.RegionFits(tensor.Type().Sizes, offset, size) {
+	if tensor, _ := data.ValuesOf(instance.ValueOf(index)); tensor != nil && allocation > 0 && data.RegionFits(tensor.Type().Sizes, offset, size) {
 		bytes := int64(tensor.Type().ElementSize())
 		for _, extent := range size {
 			bytes *= int64(extent)

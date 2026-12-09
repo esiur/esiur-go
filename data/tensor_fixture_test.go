@@ -52,47 +52,51 @@ type tensorFixture struct {
 		Hex  string `json:"hex"`
 	} `json:"rejects"`
 	Regions []struct {
-		Name   string `json:"name"`
-		Dtype  string `json:"dtype"`
-		Shape  []int  `json:"shape"`
-		Offset []int  `json:"offset"`
-		Size   []int  `json:"size"`
-		Whole  string `json:"whole"`
-		Region string `json:"region"`
-		Patch  string `json:"patch"`
-		After  string `json:"after"`
+		Name    string       `json:"name"`
+		Dtype   string       `json:"dtype"`
+		Shape   FixtureShape `json:"shape"`
+		Offsets [][]uint32   `json:"offsets"`
+		Offset  []int        `json:"offset"`
+		Size    []int        `json:"size"`
+		Whole   string       `json:"whole"`
+		Region  string       `json:"region"`
+		Patch   string       `json:"patch"`
+		After   string       `json:"after"`
 	} `json:"regions"`
 	RegionRejects []struct {
-		Name    string `json:"name"`
-		Dtype   string `json:"dtype"`
-		Shape   []int  `json:"shape"`
-		Offset  []int  `json:"offset"`
-		Size    []int  `json:"size"`
-		Message string `json:"message"`
+		Name    string       `json:"name"`
+		Dtype   string       `json:"dtype"`
+		Shape   FixtureShape `json:"shape"`
+		Offsets [][]uint32   `json:"offsets"`
+		Offset  []int        `json:"offset"`
+		Size    []int        `json:"size"`
+		Message string       `json:"message"`
 	} `json:"regionRejects"`
 	JSONNested []struct {
-		Name    string `json:"name"`
-		Element string `json:"element"`
-		JSON    string `json:"json"`
-		Shape   []int  `json:"shape"`
-		DataHex string `json:"dataHex"`
+		Name    string       `json:"name"`
+		Element string       `json:"element"`
+		JSON    string       `json:"json"`
+		Shape   FixtureShape `json:"shape"`
+		DataHex string       `json:"dataHex"`
 	} `json:"jsonNested"`
 	Heads []struct {
-		Name       string `json:"name"`
-		Position   string `json:"position"`
-		Dtype      string `json:"dtype"`
-		Shape      []int  `json:"shape"`
-		ByteLength int64  `json:"byteLength"`
-		Hex        string `json:"hex"`
+		Name       string       `json:"name"`
+		Position   string       `json:"position"`
+		Dtype      string       `json:"dtype"`
+		Shape      FixtureShape `json:"shape"`
+		Offsets    [][]uint32   `json:"offsets"`
+		ByteLength int64        `json:"byteLength"`
+		Hex        string       `json:"hex"`
 	} `json:"heads"`
 }
 
 type fixtureTensor struct {
-	Name    string `json:"name"`
-	Element string `json:"element"`
-	Shape   []int  `json:"shape"`
-	DataHex string `json:"dataHex"`
-	Hex     string `json:"hex"`
+	Name    string       `json:"name"`
+	Element string       `json:"element"`
+	Shape   FixtureShape `json:"shape"`
+	Offsets [][]uint32   `json:"offsets"`
+	DataHex string       `json:"dataHex"`
+	Hex     string       `json:"hex"`
 }
 
 func loadTensorFixture(t *testing.T) *tensorFixture {
@@ -172,7 +176,7 @@ func TestTheFixtureIsTheOneThisLibrarySpeaks(t *testing.T) {
 	if f.FixtureVersion != 1 || f.ProtocolVersion != 2 {
 		t.Fatalf("fixture %d of protocol %d", f.FixtureVersion, f.ProtocolVersion)
 	}
-	if len(f.Descriptors) != 44 || len(f.Tensors) != 70 || len(f.Rejects) != 33 || len(f.Regions) != 69 {
+	if len(f.Descriptors) != 44 || len(f.Tensors) != 70 || len(f.Rejects) != 33 || len(f.Regions) != 70 {
 		t.Fatal("the fixture is not the one these tests were written for")
 	}
 	// The element types of the fixture are this library's: every one, and no other.
@@ -337,12 +341,17 @@ func TestPackedFloatMaps(t *testing.T) {
 func TestListsOfTensors(t *testing.T) {
 	for _, e := range loadTensorFixture(t).TensorLists {
 		t.Run(e.Name, func(t *testing.T) {
-			items := make([]AnyTensor, len(e.Items))
+			items := make([]any, len(e.Items))
 			for i, item := range e.Items {
-				items[i] = item.build(t)
+				items[i] = item.built(t)
 			}
 			wire := unhex(t, e.Hex)
-			list := TypedList{Element: T.AnyTensor(elementNamed(t, e.Element)), Values: items}
+			// A list of ragged values is a TypedList<Ragged<E>> of any rank.
+			var element Tru = T.AnyTensor(elementNamed(t, e.Element))
+			if len(e.Items) > 0 && e.Items[0].Offsets != nil {
+				element = T.AnyRagged(elementNamed(t, e.Element))
+			}
+			list := TypedList{Element: element, Values: items}
 			if got := MustCompose(list); !bytes.Equal(got, wire) {
 				t.Fatalf("composed %x, want %x", got, wire)
 			}
@@ -352,7 +361,12 @@ func TestListsOfTensors(t *testing.T) {
 				t.Fatalf("parsed %#v (%v)", value, err)
 			}
 			for i := range items {
-				if item, _ := back.Index(i).Interface().(AnyTensor); !TensorsEqual(item, items[i]) {
+				got := back.Index(i).Interface()
+				if r, isRagged := items[i].(AnyRaggedTensor); isRagged {
+					if !sameRagged(AsRagged(got), r) {
+						t.Fatalf("item %d is %v", i, got)
+					}
+				} else if item, _ := got.(AnyTensor); !TensorsEqual(item, items[i].(AnyTensor)) {
 					t.Fatalf("item %d is %v", i, item)
 				}
 			}
@@ -381,13 +395,31 @@ func TestTensorBytesThatAreRefused(t *testing.T) {
 	}
 }
 
+// regionHolder is what a region is copied from and assigned into: a tensor, or a ragged value,
+// whose regions are those of its values tensor.
+type regionHolder interface {
+	CopyRegion(offset, size []int) (AnyTensor, error)
+	AssignRegion(region TensorRegion) error
+}
+
 func TestTensorRegions(t *testing.T) {
 	for _, e := range loadTensorFixture(t).Regions {
 		t.Run(e.Name, func(t *testing.T) {
 			element := elementNamed(t, e.Dtype)
-			whole, err := TensorFromBytes(element, e.Shape, unhex(t, e.Whole))
-			if err != nil {
-				t.Fatal(err)
+			var whole regionHolder
+			var values AnyTensor
+			if e.Offsets != nil {
+				ragged, err := RaggedFromBytes(element, e.Shape, e.Offsets, unhex(t, e.Whole))
+				if err != nil {
+					t.Fatal(err)
+				}
+				whole, values = ragged, ragged.ValuesTensor()
+			} else {
+				tensor, err := TensorFromBytes(element, e.Shape, unhex(t, e.Whole))
+				if err != nil {
+					t.Fatal(err)
+				}
+				whole, values = tensor, tensor
 			}
 			region, err := whole.CopyRegion(e.Offset, e.Size)
 			if err != nil {
@@ -401,14 +433,14 @@ func TestTensorRegions(t *testing.T) {
 				t.Fatal(err)
 			}
 			placed, err := NewTensorRegion(e.Offset, patch)
-			if err != nil || !placed.FitsInto(whole) {
+			if err != nil || !placed.FitsInto(values) {
 				t.Fatalf("region %v does not fit (%v)", placed, err)
 			}
 			if err := whole.AssignRegion(placed); err != nil {
 				t.Fatal(err)
 			}
-			if !bytes.Equal(whole.Bytes(), unhex(t, e.After)) {
-				t.Fatalf("after %x", whole.Bytes())
+			if !bytes.Equal(values.Bytes(), unhex(t, e.After)) {
+				t.Fatalf("after %x", values.Bytes())
 			}
 		})
 	}
@@ -417,11 +449,24 @@ func TestTensorRegions(t *testing.T) {
 func TestRegionsATensorDoesNotHave(t *testing.T) {
 	for _, e := range loadTensorFixture(t).RegionRejects {
 		t.Run(e.Name, func(t *testing.T) {
-			descriptor := T.Tensor(elementNamed(t, e.Dtype), e.Shape...)
-			length, _ := descriptor.ContentLength()
-			whole, err := TensorFromBytes(elementNamed(t, e.Dtype), e.Shape, make([]byte, length))
-			if err != nil {
-				t.Fatal(err)
+			var whole regionHolder
+			if e.Offsets != nil {
+				last := e.Offsets[len(e.Offsets)-1]
+				descriptor := T.Tensor(elementNamed(t, e.Dtype), int(last[len(last)-1]))
+				length, _ := descriptor.ContentLength()
+				ragged, err := RaggedFromBytes(elementNamed(t, e.Dtype), e.Shape, e.Offsets, make([]byte, length))
+				if err != nil {
+					t.Fatal(err)
+				}
+				whole = ragged
+			} else {
+				descriptor := T.Tensor(elementNamed(t, e.Dtype), e.Shape...)
+				length, _ := descriptor.ContentLength()
+				tensor, err := TensorFromBytes(elementNamed(t, e.Dtype), e.Shape, make([]byte, length))
+				if err != nil {
+					t.Fatal(err)
+				}
+				whole = tensor
 			}
 			if _, err := whole.CopyRegion(e.Offset, e.Size); err == nil || err.Error() != e.Message {
 				t.Fatalf("got %v, want %s", err, e.Message)
@@ -731,12 +776,22 @@ func TestTensorHeadsOfTheFixture(t *testing.T) {
 				t.Fatalf("read as %#v (%d of %d bytes, %v)", value, used, len(raw), err)
 			}
 			element := elementNamed(t, e.Dtype).Kind
-			if head.Element != element || !reflect.DeepEqual(head.Shape, append([]int{}, e.Shape...)) || head.ByteLength() != e.ByteLength {
-				t.Fatalf("read %s (%d bytes)", head, head.ByteLength())
-			}
-			built, err := NewTensorHead(element, e.Shape...)
-			if err != nil {
+			var built *TensorHead
+			if e.Offsets != nil {
+				// The head of a ragged value: its values tensor, and the descriptor and offsets.
+				built, err = NewRaggedHead(T.Ragged(TruPrimitive{Kind: element}, e.Shape...), e.Offsets)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if head.Ragged == nil || !head.Ragged.Descriptor.Match(built.Ragged.Descriptor) ||
+					!reflect.DeepEqual(head.Ragged.Offsets, e.Offsets) {
+					t.Fatalf("read %s with %v", head, head.Ragged)
+				}
+			} else if built, err = NewTensorHead(element, e.Shape...); err != nil {
 				t.Fatal(err)
+			}
+			if head.Element != element || !reflect.DeepEqual(head.Shape, built.Shape) || head.ByteLength() != e.ByteLength {
+				t.Fatalf("read %s (%d bytes)", head, head.ByteLength())
 			}
 			if got := hex.EncodeToString(MustCompose(built)); got != e.Hex {
 				t.Fatalf("composes to %s, want %s", got, e.Hex)

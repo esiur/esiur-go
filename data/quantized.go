@@ -367,25 +367,41 @@ func shapeOf(field any) (*fieldShape, string) {
 		}
 		d := v.Type()
 		return &fieldShape{d.Element, d.Sizes}, ""
+	case AnyRaggedTensor:
+		// A ragged value is named by its descriptor, never taken for its values tensor
+		// (docs/tensor-ragged.md, "Inside other values").
+		if v.isNil() {
+			return nil, ""
+		}
+		return nil, v.Type().String()
 	case *LeaseRef:
 		if v == nil || v.Head == nil {
 			return nil, ""
 		}
-		return &fieldShape{v.Head.Element, v.Head.Shape}, ""
+		return headShape(v.Head)
 	case *TensorHead:
 		if v == nil {
 			return nil, ""
 		}
-		return &fieldShape{v.Element, v.Shape}, ""
+		return headShape(v)
 	case TensorLoader:
 		if rv := reflect.ValueOf(v); rv.Kind() == reflect.Pointer && rv.IsNil() {
 			return nil, ""
 		}
 		if head := v.Head(); head != nil {
-			return &fieldShape{head.Element, head.Shape}, ""
+			return headShape(head)
 		}
 	}
 	return nil, fmt.Sprintf("%T", field)
+}
+
+// headShape is the shape of a field that is a head: its tensor's, or for the head of a ragged
+// value its ragged descriptor as the name of something that is not a tensor.
+func headShape(head *TensorHead) (*fieldShape, string) {
+	if head.Ragged != nil {
+		return nil, head.Ragged.Descriptor.String()
+	}
+	return &fieldShape{head.Element, head.Shape}, ""
 }
 
 func sameShape(a, b []int) bool {

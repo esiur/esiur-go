@@ -20,9 +20,10 @@ import (
 // their bytes, read back and dequantize, and records the rules of "Validation" refuse.
 
 type quantizedTensorJSON struct {
-	Dtype string `json:"dtype"`
-	Shape []int  `json:"shape"`
-	Data  string `json:"data"`
+	Dtype   string       `json:"dtype"`
+	Shape   FixtureShape `json:"shape"`
+	Offsets [][]uint32   `json:"offsets,omitempty"`
+	Data    string       `json:"data"`
 }
 
 type quantizedFieldsJSON struct {
@@ -43,11 +44,11 @@ type quantizedOutcome struct {
 
 type quantizedFixture struct {
 	JSONNested []struct {
-		Name    string `json:"name"`
-		Element string `json:"element"`
-		JSON    string `json:"json"`
-		Shape   []int  `json:"shape"`
-		DataHex string `json:"dataHex"`
+		Name    string       `json:"name"`
+		Element string       `json:"element"`
+		JSON    string       `json:"json"`
+		Shape   FixtureShape `json:"shape"`
+		DataHex string       `json:"dataHex"`
 	} `json:"jsonNested"`
 	Float8Narrowing []struct {
 		Name         string    `json:"name"`
@@ -82,8 +83,8 @@ type quantizedFixture struct {
 		Hex         string              `json:"hex"`
 		Fields      quantizedFieldsJSON `json:"fields"`
 		Dequantized *struct {
-			Shape []int  `json:"shape"`
-			Data  string `json:"data"`
+			Shape FixtureShape `json:"shape"`
+			Data  string       `json:"data"`
 		} `json:"dequantized"`
 		Refusal *string `json:"refusal"`
 	} `json:"quantized"`
@@ -113,8 +114,8 @@ type quantizedFixture struct {
 		Hex         string  `json:"hex"`
 		Message     *string `json:"message"`
 		Dequantized *struct {
-			Shape []int  `json:"shape"`
-			Data  string `json:"data"`
+			Shape FixtureShape `json:"shape"`
+			Data  string       `json:"data"`
 		} `json:"dequantized"`
 	} `json:"quantizedFields"`
 }
@@ -516,6 +517,33 @@ func (e *quantizedTensorJSON) tensor(t *testing.T) AnyTensor {
 	return tensor
 }
 
+// composable is what composes to the record of an entry: the QuantizedTensor its fields hold,
+// or, for a Values that is a ragged value, which no Go field holds, the record of the
+// well-known definition with its fields as they travel.
+func (f quantizedFieldsJSON) composable(t *testing.T) any {
+	t.Helper()
+	if f.Values == nil || f.Values.Offsets == nil {
+		return f.record(t)
+	}
+	values, err := RaggedFromBytes(elementNamed(t, f.Values.Dtype), f.Values.Shape, f.Values.Offsets, unhex(t, f.Values.Data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var axis, scale any
+	if f.Axis != nil {
+		axis = *f.Axis
+	}
+	if s := f.Scale.tensor(t); s != nil {
+		scale = s
+	}
+	var zeroPoint any
+	if z := f.ZeroPoint.tensor(t); z != nil {
+		zeroPoint = z
+	}
+	def, _ := WellKnownByID(QuantizedTensorTypeDefID)
+	return &LeasedRecord{Definition: def.Definition, Values: []any{axis, f.BlockSize, f.Packing, scale, values, f.Width, zeroPoint}}
+}
+
 // record is the QuantizedTensor the fields of an entry hold.
 func (f quantizedFieldsJSON) record(t *testing.T) *QuantizedTensor {
 	t.Helper()
@@ -535,6 +563,19 @@ func describeQuantizedTensor(t AnyTensor) any {
 	return map[string]any{"dtype": fixtureDtypeName(d.Element), "shape": append([]int{}, d.Sizes...), "data": hex.EncodeToString(t.Bytes())}
 }
 
+// describeQuantizedValues is the Values of a record read back: its tensor, or the ragged value
+// the record keeps in the form it was decoded in.
+func describeQuantizedValues(q QuantizedTensor) any {
+	if wire := q.wireFields(); wire != nil {
+		if r := AsRagged(wire[4]); r != nil {
+			d := r.Type()
+			return map[string]any{"dtype": fixtureDtypeName(d.Element), "shape": FixtureShapeJSON(d.Sizes),
+				"offsets": r.OffsetLists(), "data": hex.EncodeToString(r.ValuesTensor().Bytes())}
+		}
+	}
+	return describeQuantizedTensor(q.Values)
+}
+
 // describeQuantized is a record read back, in the form of the quantized sections.
 func describeQuantized(t *testing.T, value any) any {
 	t.Helper()
@@ -551,7 +592,7 @@ func describeQuantized(t *testing.T, value any) any {
 		scale = q.Scale
 	}
 	return map[string]any{"Axis": axis, "BlockSize": q.BlockSize, "Packing": q.Packing, "Scale": describeQuantizedTensor(scale),
-		"Values": describeQuantizedTensor(q.Values), "Width": q.Width, "ZeroPoint": describeQuantizedTensor(q.ZeroPoint)}
+		"Values": describeQuantizedValues(q), "Width": q.Width, "ZeroPoint": describeQuantizedTensor(q.ZeroPoint)}
 }
 
 func sameAsJSON(t *testing.T, got, want any) bool {
@@ -655,7 +696,7 @@ func TestQuantizedRejectsOfTheFixture(t *testing.T) {
 			switch e.Kind {
 			case "record":
 				// The composer and the parser never validate: the record travels and decodes.
-				record := e.Fields.record(t)
+				record := e.Fields.composable(t)
 				if got := hex.EncodeToString(MustCompose(record)); got != e.Hex {
 					t.Fatalf("composes to\n%s, want\n%s", got, e.Hex)
 				}

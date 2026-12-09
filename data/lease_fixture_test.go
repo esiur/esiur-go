@@ -73,22 +73,23 @@ type leaseFixture struct {
 		Packet     string            `json:"packet"`
 	} `json:"leasedReplies"`
 	LeaseReads []struct {
-		Name       string   `json:"name"`
-		Kind       string   `json:"kind"`
-		LeaseID    uint32   `json:"leaseId"`
-		CallbackID uint32   `json:"callbackId"`
-		Dtype      string   `json:"dtype"`
-		Shape      []int    `json:"shape"`
-		Whole      *string  `json:"whole"`
-		Offset     []int    `json:"offset"`
-		Size       []int    `json:"size"`
-		Region     *string  `json:"region"`
-		Request    string   `json:"request"`
-		Reply      *string  `json:"reply"`
-		From       string   `json:"from"`
-		Leases     []uint32 `json:"leases"`
-		Code       *uint16  `json:"code"`
-		Packet     string   `json:"packet"`
+		Name       string            `json:"name"`
+		Kind       string            `json:"kind"`
+		LeaseID    uint32            `json:"leaseId"`
+		CallbackID uint32            `json:"callbackId"`
+		Dtype      string            `json:"dtype"`
+		Shape      data.FixtureShape `json:"shape"`
+		Offsets    [][]uint32        `json:"offsets"`
+		Whole      *string           `json:"whole"`
+		Offset     []int             `json:"offset"`
+		Size       []int             `json:"size"`
+		Region     *string           `json:"region"`
+		Request    string            `json:"request"`
+		Reply      *string           `json:"reply"`
+		From       string            `json:"from"`
+		Leases     []uint32          `json:"leases"`
+		Code       *uint16           `json:"code"`
+		Packet     string            `json:"packet"`
 	} `json:"leaseReads"`
 	LeaseChoices []struct {
 		Name   string `json:"name"`
@@ -99,7 +100,9 @@ type leaseFixture struct {
 			AlreadyInline         int64 `json:"alreadyInline"`
 		} `json:"limits"`
 		ByteLengths []int64 `json:"byteLengths"`
+		OffsetBytes []int64 `json:"offsetBytes"`
 		Leased      []bool  `json:"leased"`
+		Refused     bool    `json:"refused"`
 	} `json:"leaseChoices"`
 	LeaseRejects []struct {
 		Name    string  `json:"name"`
@@ -114,9 +117,9 @@ type leaseFixture struct {
 		Side   string `json:"side"`
 		Opened bool   `json:"opened"`
 		Leases []struct {
-			LeaseID uint32 `json:"leaseId"`
-			Dtype   string `json:"dtype"`
-			Shape   []int  `json:"shape"`
+			LeaseID uint32            `json:"leaseId"`
+			Dtype   string            `json:"dtype"`
+			Shape   data.FixtureShape `json:"shape"`
 		} `json:"leases"`
 		Steps []struct {
 			From   string `json:"from"`
@@ -236,13 +239,20 @@ func leaseValue(t *testing.T, registry *data.TypeRegistry, raw json.RawMessage) 
 	var v struct {
 		Lease *uint32 `json:"lease"`
 		Head  *struct {
-			Dtype string `json:"dtype"`
-			Shape []int  `json:"shape"`
+			Dtype   string            `json:"dtype"`
+			Shape   data.FixtureShape `json:"shape"`
+			Offsets [][]uint32        `json:"offsets"`
 		} `json:"head"`
+		Ragged *struct {
+			Dtype   string            `json:"dtype"`
+			Shape   data.FixtureShape `json:"shape"`
+			Offsets [][]uint32        `json:"offsets"`
+			Data    string            `json:"data"`
+		} `json:"ragged"`
 		Tensor *struct {
-			Dtype string `json:"dtype"`
-			Shape []int  `json:"shape"`
-			Data  string `json:"data"`
+			Dtype string            `json:"dtype"`
+			Shape data.FixtureShape `json:"shape"`
+			Data  string            `json:"data"`
 		} `json:"tensor"`
 		Text      *string  `json:"text"`
 		Int32List *[]int32 `json:"int32List"`
@@ -263,8 +273,15 @@ func leaseValue(t *testing.T, registry *data.TypeRegistry, raw json.RawMessage) 
 	}
 	switch {
 	case v.Lease != nil:
-		head := must(data.NewTensorHead(elementOf(t, v.Head.Dtype), v.Head.Shape...))
+		element := elementOf(t, v.Head.Dtype)
+		if v.Head.Offsets != nil {
+			head := must(data.NewRaggedHead(data.T.Ragged(data.TruPrimitive{Kind: element}, v.Head.Shape...), v.Head.Offsets))
+			return must(data.NewLeaseRef(*v.Lease, head))
+		}
+		head := must(data.NewTensorHead(element, v.Head.Shape...))
 		return must(data.NewLeaseRef(*v.Lease, head))
+	case v.Ragged != nil:
+		return must(data.RaggedFromBytes(data.TruPrimitive{Kind: elementOf(t, v.Ragged.Dtype)}, v.Ragged.Shape, v.Ragged.Offsets, fromHex(t, v.Ragged.Data)))
 	case v.Tensor != nil:
 		return must(data.TensorFromBytes(data.TruPrimitive{Kind: elementOf(t, v.Tensor.Dtype)}, v.Tensor.Shape, fromHex(t, v.Tensor.Data)))
 	case v.Text != nil:
@@ -336,7 +353,11 @@ func describeLease(t *testing.T, value any) any {
 	t.Helper()
 	switch v := value.(type) {
 	case *data.LeaseRef:
-		return map[string]any{"lease": v.LeaseID, "head": map[string]any{"dtype": dtypeName(v.Head.Element), "shape": v.Head.Shape}}
+		return map[string]any{"lease": v.LeaseID, "head": describeHead(v.Head)}
+	case data.AnyRaggedTensor:
+		d := v.Type()
+		return map[string]any{"ragged": map[string]any{"dtype": dtypeName(d.Element), "shape": data.FixtureShapeJSON(d.Sizes),
+			"offsets": v.OffsetLists(), "data": hex.EncodeToString(v.ValuesTensor().Bytes())}}
 	case *data.LeasedRecord:
 		return describeRecord(t, v.Definition, v.Values)
 	case data.QuantizedTensor:
@@ -421,6 +442,16 @@ func sameJSON(t *testing.T, got, want any) bool {
 	return reflect.DeepEqual(normal(got), normal(want))
 }
 
+// describeHead is a head as the lease sections write it: its dtype and shape, and for the head
+// of a ragged value its ragged shape and its offsets.
+func describeHead(head *data.TensorHead) map[string]any {
+	if head.Ragged != nil {
+		return map[string]any{"dtype": dtypeName(head.Element), "shape": data.FixtureShapeJSON(head.Ragged.Descriptor.Sizes),
+			"offsets": head.Ragged.Offsets}
+	}
+	return map[string]any{"dtype": dtypeName(head.Element), "shape": head.Shape}
+}
+
 func describeLeaseRef(lease *data.LeaseRef) map[string]any {
 	position := func(at int) any {
 		if at == data.NoPosition {
@@ -428,10 +459,14 @@ func describeLeaseRef(lease *data.LeaseRef) map[string]any {
 		}
 		return at
 	}
-	return map[string]any{
+	described := map[string]any{
 		"leaseId": lease.LeaseID, "argument": position(lease.Argument), "member": position(lease.Member),
-		"returned": lease.Returned, "dtype": dtypeName(lease.Head.Element), "shape": lease.Head.Shape,
+		"returned": lease.Returned,
 	}
+	for key, value := range describeHead(lease.Head) {
+		described[key] = value
+	}
+	return described
 }
 
 func rawHeads(heads []json.RawMessage) []any {
@@ -688,8 +723,15 @@ func TestLeaseReadsAndEndsOfTheFixture(t *testing.T) {
 				return
 			}
 			element := data.TruPrimitive{Kind: elementOf(t, e.Dtype)}
-			whole := must(data.TensorFromBytes(element, e.Shape, fromHex(t, *e.Whole)))
-			region := must(whole.CopyRegion(e.Offset, e.Size))
+			var region data.AnyTensor
+			if e.Offsets != nil {
+				// A lease of a ragged value serves regions of its values tensor.
+				whole := must(data.RaggedFromBytes(element, e.Shape, e.Offsets, fromHex(t, *e.Whole)))
+				region = must(whole.CopyRegion(e.Offset, e.Size))
+			} else {
+				whole := must(data.TensorFromBytes(element, e.Shape, fromHex(t, *e.Whole)))
+				region = must(whole.CopyRegion(e.Offset, e.Size))
+			}
 			reply := must(data.ComposeRegionReply(0, region))
 			if got := hex.EncodeToString(must(packet.ComposeReply(packet.ReplyCompleted, e.CallbackID, reply))); got != *e.Reply {
 				t.Fatalf("the reply composes to %s, want %s", got, *e.Reply)
@@ -713,8 +755,14 @@ func TestLeaseChoicesOfTheFixture(t *testing.T) {
 			MaximumAllocationSize: e.Limits.MaximumAllocationSize, MaximumPacketSize: e.Limits.MaximumPacketSize,
 			InlineTensorLimit: e.Limits.InlineTensorLimit, AlreadyInline: e.Limits.AlreadyInline,
 		}
-		if got := data.ChooseLeases(e.ByteLengths, limits); !reflect.DeepEqual(got, append([]bool{}, e.Leased...)) {
-			t.Errorf("%s: %v, want %v", e.Name, got, e.Leased)
+		if e.OffsetBytes == nil {
+			if got := data.ChooseLeases(e.ByteLengths, limits); !reflect.DeepEqual(got, append([]bool{}, e.Leased...)) {
+				t.Errorf("%s: %v, want %v", e.Name, got, e.Leased)
+			}
+		}
+		plan := data.PlanLeases(e.ByteLengths, e.OffsetBytes, limits)
+		if !reflect.DeepEqual(plan.Leased, append([]bool{}, e.Leased...)) || plan.Refused != e.Refused {
+			t.Errorf("%s: %v refused %v, want %v refused %v", e.Name, plan.Leased, plan.Refused, e.Leased, e.Refused)
 		}
 	}
 }

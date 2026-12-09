@@ -142,28 +142,51 @@ func weightsBecome(t *testing.T, r *RemoteResource, want ...float32) {
 	eventually(t, func() bool { return reflect.DeepEqual(weightsOf(t, r), want) })
 }
 
+// fixtureShape is a shape as the shared vectors write it: a ragged dimension is "~".
+type fixtureShape []int
+
+func (s *fixtureShape) UnmarshalJSON(b []byte) error {
+	var raw []any
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*s = make(fixtureShape, len(raw))
+	for i, size := range raw {
+		switch v := size.(type) {
+		case float64:
+			(*s)[i] = int(v)
+		case string:
+			(*s)[i] = data.RaggedDim
+		default:
+			(*s)[i] = -1
+		}
+	}
+	return nil
+}
+
 func TestTensorNotificationsMatchTheSharedVectors(t *testing.T) {
 	raw, err := os.ReadFile("../data/testdata/tensor-v1.json")
 	must(t, err)
 	var fixture struct {
 		Notifications []struct {
-			Name       string  `json:"name"`
-			Action     uint8   `json:"action"`
-			ResourceID uint32  `json:"resourceId"`
-			Generation string  `json:"generation"`
-			Revision   string  `json:"revision"`
-			RecordedAt string  `json:"recordedAt"`
-			Index      int     `json:"index"`
-			Base       *string `json:"base"`
-			Offset     []int   `json:"offset"`
-			Dtype      string  `json:"dtype"`
-			Shape      []int   `json:"shape"`
-			Data       string  `json:"data"`
-			Packet     string  `json:"packet"`
+			Name       string       `json:"name"`
+			Action     uint8        `json:"action"`
+			ResourceID uint32       `json:"resourceId"`
+			Generation string       `json:"generation"`
+			Revision   string       `json:"revision"`
+			RecordedAt string       `json:"recordedAt"`
+			Index      int          `json:"index"`
+			Base       *string      `json:"base"`
+			Offset     []int        `json:"offset"`
+			Dtype      string       `json:"dtype"`
+			Shape      fixtureShape `json:"shape"`
+			Offsets    [][]uint32   `json:"offsets"`
+			Data       string       `json:"data"`
+			Packet     string       `json:"packet"`
 		} `json:"notifications"`
 	}
 	must(t, json.Unmarshal(raw, &fixture))
-	if len(fixture.Notifications) != 37 {
+	if len(fixture.Notifications) != 39 {
 		t.Fatalf("%d notifications", len(fixture.Notifications))
 	}
 	// The dtype names the FP8 variant (docs/tensor-quantized.md, "JSON"), which
@@ -179,8 +202,15 @@ func TestTensorNotificationsMatchTheSharedVectors(t *testing.T) {
 			must(t, err)
 
 			elements, _ := hex.DecodeString(e.Data)
-			tensor, err := data.TensorFromBytes(data.TruPrimitive{Kind: element.Element}, e.Shape, elements)
+			// A whole ragged value has offsets (docs/tensor-ragged.md, "Notifications and delivery").
+			var value any
+			if e.Offsets != nil {
+				value, err = data.RaggedFromBytes(data.TruPrimitive{Kind: element.Element}, e.Shape, e.Offsets, elements)
+			} else {
+				value, err = data.TensorFromBytes(data.TruPrimitive{Kind: element.Element}, e.Shape, elements)
+			}
 			must(t, err)
+			tensor := data.AsTensor(value)
 			generation, _ := hex.DecodeString(e.Generation)
 			var revision uint64
 			fmt.Sscan(e.Revision, &revision)
@@ -188,7 +218,7 @@ func TestTensorNotificationsMatchTheSharedVectors(t *testing.T) {
 			must(t, err)
 			at, err := time.Parse(time.RFC3339Nano, e.RecordedAt)
 			must(t, err)
-			carried := []any{tensor}
+			carried := []any{value}
 			var base uint64
 			if e.Action == packet.PropertyRegionModified {
 				fmt.Sscan(*e.Base, &base)
@@ -218,6 +248,15 @@ func TestTensorNotificationsMatchTheSharedVectors(t *testing.T) {
 				if uint64(readBase) != base || !ok || !reflect.DeepEqual(offset, append([]int{}, e.Offset...)) {
 					t.Fatalf("region read back as %v %v", values[5], values[6])
 				}
+			}
+			if tensor == nil {
+				received := data.AsRagged(values[len(values)-1])
+				again, _ := data.Compose(received)
+				composed, _ := data.Compose(value)
+				if received == nil || !bytes.Equal(again, composed) {
+					t.Fatalf("ragged value read back as %v", values[len(values)-1])
+				}
+				return
 			}
 			if received := data.AsTensor(values[len(values)-1]); !data.TensorsEqual(received, tensor) {
 				t.Fatalf("tensor read back as %v", received)

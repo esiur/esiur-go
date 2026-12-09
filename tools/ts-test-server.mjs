@@ -4,7 +4,8 @@
 // line, and runs until stdin closes. sys/large has a tensor that is larger than the limits the
 // interop tests give a client, and takes region writes. sys/model also has functions that take
 // and return tensors above the limits, which are leased. sys/quant has FP8 and QuantizedTensor
-// members.
+// members. sys/corpus has ragged tensors (docs/tensor-ragged.md): a small property, one larger than
+// the limits the interop tests give a client, and functions that take and return ragged values.
 // Usage: node tools/ts-test-server.mjs [path-to-esiur-ts] [options-json]
 // options: {inlineTensorLimit} (the EpServer option of that name).
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -30,6 +31,7 @@ import { AesEncryptionProvider } from "${root}/src/security/cryptography/AesEncr
 import { stringToBytes } from "${root}/src/data/DC.ts";
 import { TruIdentifier } from "${root}/src/data/TruIdentifier.ts";
 import { QuantizedTensor } from "${root}/src/resource/QuantizedTensor.ts";
+import { RaggedTensor } from "${root}/src/data/RaggedTensor.ts";
 
 // Writing a property is denied unless a permissions manager allows it; this one allows everything.
 class AllowAll {
@@ -179,6 +181,61 @@ class Quant extends Resource {
   }
 }
 
+// Ragged tensors (docs/tensor-ragged.md). tokens holds rows of 3 and 1 Int32 counting from 0;
+// large holds rows of 10, 0, 20 and 10 entries of 256 Float32 (40 KiB) whose element i is i.
+function int32Rows(start: number, lengths: number[]): RaggedTensor {
+  const offsets = [0];
+  for (const length of lengths) offsets.push(offsets[offsets.length - 1] + length);
+  const last = offsets[offsets.length - 1];
+  return new RaggedTensor(t.i32, [lengths.length, "~"], [Uint32Array.from(offsets)],
+    new Tensor(t.i32, [last], Int32Array.from({ length: last }, (_, i) => start + i)));
+}
+function floatRows(lengths: number[], width: number): RaggedTensor {
+  const offsets = [0];
+  for (const length of lengths) offsets.push(offsets[offsets.length - 1] + length);
+  const last = offsets[offsets.length - 1];
+  return new RaggedTensor(t.f32, [lengths.length, "~", width], [Uint32Array.from(offsets)],
+    new Tensor(t.f32, [last, width], Float32Array.from({ length: last * width }, (_, i) => i)));
+}
+
+class Corpus extends Resource {
+  @Export(t.ragged(t.i32, [null, "~"])) @RegionWritable() accessor tokens: RaggedTensor | null = int32Rows(0, [3, 1]);
+  @Export(t.ragged(t.f32, [null, "~", 256])) @RegionWritable() accessor large: RaggedTensor | null = floatRows([10, 0, 20, 10], 256);
+  @Export(t.tensor(t.i32, [4])) accessor plain = new Tensor(t.i32, [4], new Int32Array([1, 2, 3, 4]));
+
+  // Returns the ragged value it was given.
+  @Export(t.ragged(t.i32), [t.ragged(t.i32)]) echo(x: RaggedTensor): RaggedTensor {
+    return x;
+  }
+  // The rows of a leased ragged value, loaded through its handle.
+  @Export(t.i32, [t.ragged(t.i32)], { arguments: [{ lease: true }] }) async count(x: { load(): PromiseLike<RaggedTensor> }): Promise<number> {
+    return (await x.load()).rowCount;
+  }
+  // A handle returned to its owner.
+  @Export(t.ragged(t.i32), [t.ragged(t.i32)], { arguments: [{ lease: true }] }) keep(x: unknown): unknown {
+    return x;
+  }
+  // A ragged value of rows of 0, 10 and 20 entries of 256 Float32, above the limits.
+  @Export(t.ragged(t.f32), [t.i32]) make(rows: number): RaggedTensor {
+    return floatRows(Array.from({ length: rows }, (_, i) => (i % 3) * 10), 256);
+  }
+  // The node's own tokens, as rows.
+  @Export(t.list(t.list(t.i32))) rows(): number[][] {
+    const value = this.tokens!;
+    const list = value.offsets[0];
+    return Array.from({ length: value.rowCount }, (_, i) => Array.from((value.values.data as Int32Array).slice(list[i], list[i + 1])));
+  }
+  // Replaces tokens whole: rows of the given lengths counting from start.
+  @Export(t.void, [t.i32, t.list(t.i32)]) setTokens(start: number, lengths: number[]): void {
+    this.tokens = int32Rows(start, Array.from(lengths));
+  }
+  // Writes value into entries first to first + count of tokens, and says so.
+  @Export(t.void, [t.i32, t.i32, t.i32]) fillTokens(first: number, count: number, value: number): void {
+    (this.tokens!.values.data as Int32Array).fill(value, first, first + count);
+    this.instance!.modifiedRegion("tokens", [first], [count]);
+  }
+}
+
 const warehouse = new Warehouse();
 warehouse.registerManager(new AllowAll() as never, true);
 warehouse.registerAuthenticationProvider(new Accounts());
@@ -189,6 +246,7 @@ const other = await warehouse.put("sys/other", new Greeter());
 await warehouse.put("sys/model", new Model());
 await warehouse.put("sys/large", new Large());
 await warehouse.put("sys/quant", new Quant());
+await warehouse.put("sys/corpus", new Corpus());
 await warehouse.open();
 // Two resources that refer to each other.
 greeter.partner = other;

@@ -1132,14 +1132,38 @@ func AsTensor(value any) AnyTensor {
 // sentence that starts with the member: "is declared Tensor<Float32>[*,4] and cannot hold
 // Tensor<Float32>[2,3]." It is empty when the tensor is accepted, and when the declaration or
 // the value is not a tensor.
+//
+// A ragged declaration accepts no tensor and a tensor declaration no ragged value
+// (docs/tensor-ragged.md, "Type descriptor"); between ragged ones the message is the same.
 func DescribeTensorMismatch(declared Tru, value any) string {
-	d, ok := declared.(TensorType)
-	t := AsTensor(value)
-	if !ok || t == nil || d.Accepts(t.Type()) {
+	tensor, ragged, ok := describeTensorValue(value)
+	if !ok {
 		return ""
 	}
-	d.IsNullable = false
-	return "is declared " + d.String() + " and cannot hold " + t.String() + "."
+	var name string
+	switch d := declared.(type) {
+	case TensorType:
+		if tensor != nil && d.Accepts(*tensor) {
+			return ""
+		}
+		d.IsNullable = false
+		name = d.String()
+	case RaggedType:
+		if ragged != nil && d.Accepts(*ragged) {
+			return ""
+		}
+		d.IsNullable = false
+		name = d.String()
+	default:
+		return ""
+	}
+	held := ""
+	if tensor != nil {
+		held = tensor.String()
+	} else {
+		held = ragged.String()
+	}
+	return "is declared " + name + " and cannot hold " + held + "."
 }
 
 // TensorDeclarationError reports a tensor that met a declared type that does not accept it:

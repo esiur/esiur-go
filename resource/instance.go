@@ -200,12 +200,12 @@ func (i *Instance) UpdateRegion(name string, offset, size []int, change func()) 
 	i.journal.Lock()
 	defer i.journal.Unlock()
 	whole := i.ValueOf(index)
-	tensor := data.AsTensor(whole)
+	tensor, described := data.ValuesOf(whole)
 	if tensor == nil {
 		return fmt.Errorf("Property `%s` holds no tensor to take a region of.", property.Name)
 	}
 	if !data.RegionFits(tensor.Type().Sizes, offset, size) {
-		return fmt.Errorf("Property `%s` is %s and %s.", property.Name, tensor, data.DescribeMissingRegion(offset, size))
+		return fmt.Errorf("Property `%s` is %s and %s.", property.Name, described, data.DescribeMissingRegion(offset, size))
 	}
 	if change != nil {
 		change()
@@ -280,7 +280,7 @@ func (i *Instance) WriteRegion(ctx context.Context, index int, offset []int, ele
 		return 0, fmt.Errorf("Property `%s` does not accept region writes.", property.Name)
 	}
 	whole := i.ValueOf(index)
-	tensor := data.AsTensor(whole)
+	tensor, described := data.ValuesOf(whole)
 	if tensor == nil {
 		return 0, fmt.Errorf("Property `%s` holds no tensor to take a region of.", property.Name)
 	}
@@ -288,11 +288,11 @@ func (i *Instance) WriteRegion(ctx context.Context, index int, offset []int, ele
 		return 0, fmt.Errorf("Property `%s` cannot take a region that is no tensor.", property.Name)
 	}
 	if element := elements.Type().Element; element != tensor.Type().Element {
-		return 0, fmt.Errorf("Property `%s` is %s and cannot take a region of Tensor<%s>.", property.Name, tensor, element)
+		return 0, fmt.Errorf("Property `%s` is %s and cannot take a region of Tensor<%s>.", property.Name, described, element)
 	}
 	size := elements.Type().Sizes
 	if !data.RegionFits(tensor.Type().Sizes, offset, size) {
-		return 0, fmt.Errorf("Property `%s` is %s and %s.", property.Name, tensor, data.DescribeMissingRegion(offset, size))
+		return 0, fmt.Errorf("Property `%s` is %s and %s.", property.Name, described, data.DescribeMissingRegion(offset, size))
 	}
 	i.mu.Lock()
 	current := i.ages[index]
@@ -326,12 +326,12 @@ func (i *Instance) ReadRegion(index int, offset, size []int, reader func(age uin
 	property := i.Type.Properties[index]
 	i.journal.Lock()
 	defer i.journal.Unlock()
-	tensor := data.AsTensor(i.ValueOf(index))
+	tensor, described := data.ValuesOf(i.ValueOf(index))
 	if tensor == nil {
 		return fmt.Errorf("Property `%s` holds no tensor to take a region of.", property.Name)
 	}
 	if !data.RegionFits(tensor.Type().Sizes, offset, size) {
-		return fmt.Errorf("Property `%s` is %s and %s.", property.Name, tensor, data.DescribeMissingRegion(offset, size))
+		return fmt.Errorf("Property `%s` is %s and %s.", property.Name, described, data.DescribeMissingRegion(offset, size))
 	}
 	part, err := tensor.CopyRegion(offset, size)
 	if err != nil {

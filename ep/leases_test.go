@@ -60,7 +60,11 @@ func counting(shape ...int) *data.Tensor[float32] {
 // register registers result leases (call nil) or argument leases of call on c.
 func register(t *testing.T, c *Connection, call any, tensors ...data.AnyTensor) []uint32 {
 	t.Helper()
-	ids, err := c.leases.registerOwnedLeases(tensors, call)
+	sources := make([]any, len(tensors))
+	for i, tensor := range tensors {
+		sources[i] = tensor
+	}
+	ids, err := c.leases.registerOwnedLeases(sources, call)
 	must(t, err)
 	return ids
 }
@@ -1137,7 +1141,7 @@ func TestResultLeasesAreRefusedPastTheOwnersBounds(t *testing.T) {
 	settings.MaximumLeasedBytes = 100
 	pair.server.SetLeaseSettings(settings)
 	register(t, pair.server, nil, counting(16)) // 64 bytes
-	_, err := leases.registerOwnedLeases([]data.AnyTensor{counting(4), counting(8)}, nil)
+	_, err := leases.registerOwnedLeases([]any{counting(4), counting(8)}, nil)
 	if !errors.Is(err, data.ErrLimit) || err.Error() !=
 		"Leasing 48 more bytes would take the result leases of this connection past maximumLeasedBytes (100)." {
 		t.Fatalf("past MaximumLeasedBytes: %v", err)
@@ -1149,7 +1153,7 @@ func TestResultLeasesAreRefusedPastTheOwnersBounds(t *testing.T) {
 	settings.MaximumLeasedBytes, settings.MaximumLeases = 0, 2
 	pair.server.SetLeaseSettings(settings)
 	register(t, pair.server, nil, counting(1))
-	_, err = leases.registerOwnedLeases([]data.AnyTensor{counting(1)}, nil)
+	_, err = leases.registerOwnedLeases([]any{counting(1)}, nil)
 	if !errors.Is(err, data.ErrLimit) || err.Error() != "1 more lease would take the connection past maximumLeases (2)." {
 		t.Fatalf("past MaximumLeases: %v", err)
 	}
@@ -1159,7 +1163,7 @@ func TestResultLeasesAreRefusedPastTheOwnersBounds(t *testing.T) {
 	settings.MaximumLeases = 0
 	pair.server.SetLeaseSettings(settings)
 	pair.node.warehouse.SetMaximumLeasedBytes(80)
-	_, err = leases.registerOwnedLeases([]data.AnyTensor{counting(4)}, nil)
+	_, err = leases.registerOwnedLeases([]any{counting(4)}, nil)
 	if !errors.Is(err, data.ErrLimit) || !strings.Contains(err.Error(), "process past maximumLeasedBytes (80)") {
 		t.Fatalf("past the warehouse's bound: %v", err)
 	}
@@ -1203,7 +1207,7 @@ func TestLeaseCopiesCopiesNothingForALeaseTheBoundsRefuse(t *testing.T) {
 	tensor := cloneCounting{counting(8, 8), clones} // 256 bytes
 	refused := func(what, message string) {
 		t.Helper()
-		_, err := leases.registerOwnedLeases([]data.AnyTensor{tensor}, nil)
+		_, err := leases.registerOwnedLeases([]any{tensor}, nil)
 		if !errors.Is(err, data.ErrLimit) || !strings.Contains(err.Error(), message) {
 			t.Fatalf("past %s: %v", what, err)
 		}
@@ -1251,7 +1255,7 @@ func TestTheLeasesOfAMessageAreAllRegisteredOrNone(t *testing.T) {
 			return next()
 		}
 	})
-	_, err := leases.registerOwnedLeases([]data.AnyTensor{counting(4, 4), counting(8, 8)}, nil)
+	_, err := leases.registerOwnedLeases([]any{counting(4, 4), counting(8, 8)}, nil)
 	if err == nil || err.Error() != "Every lease id of this side is live." {
 		t.Fatalf("the second id: %v", err)
 	}
@@ -1269,7 +1273,7 @@ func TestLeasesAreNotRegisteredOnAConnectionThatHasClosed(t *testing.T) {
 	pair := startLeasePair(t, ServerConfig{}, Config{})
 	pair.client.Close()
 	eventually(t, pair.server.isDone)
-	_, err := pair.server.leases.registerOwnedLeases([]data.AnyTensor{counting(2, 3)}, nil)
+	_, err := pair.server.leases.registerOwnedLeases([]any{counting(2, 3)}, nil)
 	expectError(t, err, core.Management, core.TransferFailed, "The connection has closed.")
 	if pair.server.leases.ownedCount() != 0 {
 		t.Fatal("a lease was registered after the close")

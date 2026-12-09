@@ -58,11 +58,34 @@ type tensorLoad struct {
 	outstanding int
 	totalBytes  int64
 	doneBytes   int64
+	// wrap makes the value of the property from the buffer when the load completes: the ragged
+	// value over it for a ragged property, whose buffer is its values tensor
+	// (docs/tensor-ragged.md, "Properties, heads and loading"); nil for a tensor.
+	wrap func(values data.AnyTensor) (any, error)
+	// description names what the load fills in region messages; the buffer's when empty.
+	description string
 }
 
+func (l *tensorLoad) describe() string {
+	if l.description != "" {
+		return l.description
+	}
+	return l.buffer.String()
+}
+
+// rewrapRagged is the wrap of a load into the values tensor of held: nil for no ragged value.
+func rewrapRagged(held data.AnyRaggedTensor) func(data.AnyTensor) (any, error) {
+	if held == nil {
+		return nil
+	}
+	return func(values data.AnyTensor) (any, error) { return held.WithValues(values) }
+}
+
+// loadResult is what a load gives its waiters: the tensor, or the ragged value, the property
+// holds once it is loaded.
 type loadResult struct {
-	tensor data.AnyTensor
-	err    error
+	value any
+	err   error
 }
 
 type loadWaiter struct {
@@ -184,6 +207,12 @@ func (c *Connection) getPropertyRegion(instanceID uint32, index int, offset, siz
 		var region data.AnyTensor
 		var age int64
 		if len(reply) >= 2 {
+			// A ragged value decodes, and is refused before the region is looked at
+			// (docs/tensor-ragged.md, "Heads").
+			if ragged := data.AsRagged(reply[1]); ragged != nil {
+				completed(0, nil, core.ManagementError(core.ParseError, "%s", data.RaggedRegionValueError(ragged).Error()))
+				return
+			}
 			age, err = asInt(reply[0])
 			region = data.AsTensor(reply[1])
 		}
@@ -270,6 +299,13 @@ func (r *RemoteResource) beginLoadLocked(index int, head *data.TensorHead) (*ten
 		return nil, err
 	}
 	load := &tensorLoad{index: index, buffer: buffer, whole: true, totalBytes: head.ByteLength()}
+	if ragged := head.Ragged; ragged != nil {
+		// The buffer is the values tensor; the offsets came with the head.
+		load.description = head.DescribeWithValues()
+		load.wrap = func(values data.AnyTensor) (any, error) {
+			return data.RaggedOf(ragged.Descriptor, ragged.Offsets, values)
+		}
+	}
 	load.pending = data.PlanTensorChunks(head.Shape, data.TensorElementSize(head.Element), r.conn.chunkBytes())
 	r.loads[index] = load
 	return load, nil
@@ -320,9 +356,9 @@ func (r *RemoteResource) chunkArrived(load *tensorLoad, offset []int, age uint64
 	case age != held:
 		reason = fmt.Sprintf("is at revision %d and a chunk of it was read at revision %d", held, age)
 	case region.Type().Element != load.buffer.Type().Element:
-		reason = fmt.Sprintf("is %s and cannot take a chunk of %s", load.buffer, region.Type().Element)
+		reason = fmt.Sprintf("is %s and cannot take a chunk of %s", load.describe(), region.Type().Element)
 	case !part.FitsInto(load.buffer):
-		reason = fmt.Sprintf("is %s and %s", load.buffer, data.DescribeMissingRegion(offset, region.Type().Sizes))
+		reason = fmt.Sprintf("is %s and %s", load.describe(), data.DescribeMissingRegion(offset, region.Type().Sizes))
 	}
 	if reason == "" {
 		if err := load.buffer.AssignRegion(part); err != nil {
@@ -406,17 +442,33 @@ func (c *Connection) isDone() bool {
 func (r *RemoteResource) completeLoadLocked(load *tensorLoad) {
 	index := load.index
 	delete(r.loads, index)
-	value := load.buffer
+	values := load.buffer
 	if load.whole {
 		delete(r.heads, index)
 	} else {
 		// A new object over the same elements, so that code comparing references sees a change.
-		value = load.buffer.SameBuffer()
+		values = load.buffer.SameBuffer()
+	}
+	var value any = values
+	if load.wrap != nil {
+		wrapped, err := load.wrap(values)
+		if err != nil {
+			// Never the case for offsets that were checked when the head arrived.
+			r.requestResynchronizationLocked(index, r.ages[index])
+			waiters := r.loadWaiters[index]
+			delete(r.loadWaiters, index)
+			r.mu.Unlock()
+			for _, waiter := range waiters {
+				waiter.done <- loadResult{err: err}
+			}
+			return
+		}
+		value = wrapped
 	}
 	waiters := r.loadWaiters[index]
 	delete(r.loadWaiters, index)
 	for _, waiter := range waiters {
-		waiter.done <- loadResult{tensor: value}
+		waiter.done <- loadResult{value: value}
 	}
 	cursor := resource.Cursor{Generation: r.cursor.Generation, Revision: r.ages[index]}
 	r.applyPropertyLocked(index, PropertyChange{Value: value}, cursor, r.dates[index])
@@ -430,14 +482,16 @@ func (r *RemoteResource) completeLoadLocked(load *tensorLoad) {
 func (r *RemoteResource) takeStateLocked(index int, value any) (visible any, head *data.TensorHead, started *tensorLoad) {
 	head, _ = value.(*data.TensorHead)
 	delete(r.loads, index)
+	// A whole value or a head is the only way the offsets of a ragged property change.
+	r.offsetsCounters[index]++
 	if head == nil {
 		delete(r.heads, index)
 		r.values[index] = value
 		waiters := r.loadWaiters[index]
 		delete(r.loadWaiters, index)
 		for _, waiter := range waiters {
-			if tensor := data.AsTensor(value); tensor != nil {
-				waiter.done <- loadResult{tensor: tensor}
+			if tensor, _ := data.ValuesOf(value); tensor != nil {
+				waiter.done <- loadResult{value: value}
 			} else {
 				waiter.done <- loadResult{err: errors.New("The property no longer holds a tensor.")}
 			}
@@ -508,8 +562,20 @@ func (r *RemoteResource) loadWanted(ctx context.Context) error {
 // with the bytes received and the bytes in total.
 //
 // The tensor returned is the one the property holds from then on: the peer's later changes are
-// written into it (see Get and View).
+// written into it (see Get and View). For a ragged property it is the values tensor; LoadValue
+// returns the ragged value.
 func (r *RemoteResource) LoadTensor(ctx context.Context, name string, progress func(done, total int64)) (data.AnyTensor, error) {
+	value, err := r.LoadValue(ctx, name, progress)
+	if err != nil {
+		return nil, err
+	}
+	tensor, _ := data.ValuesOf(value)
+	return tensor, nil
+}
+
+// LoadValue is LoadTensor that returns what the property holds once it is loaded: the tensor,
+// or the ragged value (a *data.RaggedTensor[E]) of a ragged property.
+func (r *RemoteResource) LoadValue(ctx context.Context, name string, progress func(done, total int64)) (any, error) {
 	p, err := r.property(name)
 	if err != nil {
 		return nil, err
@@ -519,12 +585,12 @@ func (r *RemoteResource) LoadTensor(ctx context.Context, name string, progress f
 	r.keepLoaded[index] = true
 	head := r.heads[index]
 	if head == nil {
-		tensor := data.AsTensor(r.values[index])
+		value := r.values[index]
 		r.mu.Unlock()
-		if tensor == nil {
+		if tensor, _ := data.ValuesOf(value); tensor == nil {
 			return nil, fmt.Errorf("Property `%s` holds no tensor to load.", p.Name)
 		}
-		return tensor, nil
+		return value, nil
 	}
 	if head.ByteLength() > math.MaxInt {
 		delete(r.keepLoaded, index)
@@ -546,7 +612,7 @@ func (r *RemoteResource) LoadTensor(ctx context.Context, name string, progress f
 	}
 	select {
 	case result := <-waiter.done:
-		return result.tensor, result.err
+		return result.value, result.err
 	case <-ctx.Done():
 		r.mu.Lock()
 		waiters := r.loadWaiters[index]
@@ -577,7 +643,7 @@ func (r *RemoteResource) UnloadTensor(name string) error {
 	delete(r.keepLoaded, index)
 	delete(r.loads, index)
 	if r.heads[index] == nil {
-		if head := data.HeadOf(data.AsTensor(r.values[index])); head != nil {
+		if head := data.HeadOfValue(r.values[index]); head != nil {
 			r.heads[index] = head
 		}
 	}
@@ -613,21 +679,23 @@ func (r *RemoteResource) GetRegion(ctx context.Context, name string, offset, siz
 	}
 	index := p.Index
 	r.mu.Lock()
+	// A region of a ragged property is a region of its values tensor.
 	head, load := r.heads[index], r.loads[index]
 	var held data.AnyTensor
+	heldDescription := ""
 	if head == nil && load == nil {
-		held = data.AsTensor(r.values[index])
+		held, heldDescription = data.ValuesOf(r.values[index])
 	}
 	var shape []int
 	description, found := "", true
 	switch {
 	case held != nil:
-		shape, description = held.Type().Sizes, held.String()
+		shape, description = held.Type().Sizes, heldDescription
 	case head != nil:
-		shape, description = head.Shape, head.String()
+		shape, description = head.Shape, head.DescribeWithValues()
 	case load != nil:
 		// A part of the tensor held is being fetched again: the node has the elements.
-		shape, description = load.buffer.Type().Sizes, load.buffer.String()
+		shape, description = load.buffer.Type().Sizes, load.describe()
 	default:
 		found = false
 	}
@@ -655,7 +723,10 @@ func (r *RemoteResource) GetRegion(ctx context.Context, name string, offset, siz
 	}
 	select {
 	case result := <-done:
-		return result.tensor, result.err
+		if result.err != nil {
+			return nil, result.err
+		}
+		return result.value.(data.AnyTensor), nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -691,23 +762,29 @@ func (r *RemoteResource) setRegion(ctx context.Context, name string, offset []in
 	r.mu.Lock()
 	head := r.heads[index]
 	var held data.AnyTensor
+	heldDescription := ""
 	if head == nil {
-		held = data.AsTensor(r.values[index])
+		held, heldDescription = data.ValuesOf(r.values[index])
 	}
 	r.mu.Unlock()
 
-	// What can be checked here is checked before anything is sent, with the node's messages.
+	// What can be checked here is checked before anything is sent, with the node's messages. A
+	// region of a ragged property is a region of its values tensor.
 	var element data.TruIdentifier
 	var shape []int
 	description, known, hasShape := "", false, false
+	declaredRagged, isRagged := p.ValueType.(data.RaggedType)
 	switch declared, isTensor := p.ValueType.(data.TensorType); {
 	case held != nil:
-		element, shape, description, known, hasShape = held.Type().Element, held.Type().Sizes, held.String(), true, true
+		element, shape, description, known, hasShape = held.Type().Element, held.Type().Sizes, heldDescription, true, true
 	case head != nil:
-		element, shape, description, known, hasShape = head.Element, head.Shape, head.String(), true, true
+		element, shape, description, known, hasShape = head.Element, head.Shape, head.DescribeWithValues(), true, true
 	case isTensor:
 		declared.IsNullable = false
 		element, description, known = declared.Element, declared.String(), true
+	case isRagged:
+		declaredRagged.IsNullable = false
+		element, description, known = declaredRagged.Element, declaredRagged.String(), true
 	}
 	sent := value.Type()
 	if known && element != sent.Element {

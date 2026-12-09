@@ -742,3 +742,190 @@ func TestEsiurDotnetClientExchangesQuantizedTensorsWithAGoNode(t *testing.T) {
 		t.Fatalf("the client printed %v, want %v:\n%s", printed, want, stdout.String())
 	}
 }
+
+// Ragged tensors with esiur-dotnet (docs/tensor-ragged.md, "Protocol"), both ways. As a node the
+// program hosts sys/ragged (interop/RaggedProbe.cs): Tokens, rows of 2, 3 and 1 Float32 sent
+// inline; Large, 40 entries of 256 Float32 in rows of 10, 0, 20 and 10, above the client's 16 KiB
+// allocation limit; Total and Make. As a client in the "ragged" mode it runs
+// interop/RaggedClient.cs, which accepts 16 KiB in one value and leases arguments above 1024
+// bytes, against a node that hosts the same members under the names of the esiur-ts node.
+
+const dotnetRaggedWidth = 256
+
+// dotnetRagged is RaggedLive.Counting: rows of the given lengths, width elements to an entry
+// (none for 0), element i being i.
+func dotnetRagged(width int, lengths ...int) *data.RaggedTensor[float32] {
+	offsets := make([]uint32, len(lengths)+1)
+	for i, n := range lengths {
+		offsets[i+1] = offsets[i] + uint32(n)
+	}
+	last := int(offsets[len(lengths)])
+	shape, valuesShape, count := []int{len(lengths), data.RaggedDim}, []int{last}, last
+	if width > 0 {
+		shape, valuesShape, count = append(shape, width), append(valuesShape, width), last*width
+	}
+	return data.MustRaggedTensor(shape, [][]uint32{offsets}, data.MustTensor(valuesShape, countingFloats(0, count)))
+}
+
+func TestGoClientExchangesRaggedTensorsWithAnEsiurDotnetNode(t *testing.T) {
+	endpoint := startDotnetNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cfg := smallClient(0)
+	cfg.InlineTensorLimit = 1024
+	c, err := Connect(ctx, endpoint, cfg)
+	must(t, err)
+	defer c.Close()
+	probe, err := c.Get(ctx, "sys/ragged")
+	must(t, err)
+	tokens, large := memberOf(t, probe, "tokens"), memberOf(t, probe, "large")
+	totalName, makeName := memberOf(t, probe, "total"), memberOf(t, probe, "make")
+
+	// The names as the node declares them, which the messages use.
+	p, _ := probe.TypeDef().FindProperty(large)
+	tokensDef, _ := probe.TypeDef().FindProperty(tokens)
+	large, tokens = p.Name, tokensDef.Name
+	if declared := p.ValueType.WithNullable(false).String(); declared != "Ragged<Float32>[*,~,256]" {
+		t.Fatalf("%s is declared %s", large, declared)
+	}
+
+	// A small ragged property arrives inline.
+	offsets, values := floatRowsOf(t, probe.Value(tokens))
+	if r := probe.Value(tokens).(*data.RaggedTensor[float32]); r.String() != "Ragged<Float32>[3,~]" ||
+		!reflect.DeepEqual(offsets, []uint32{0, 2, 5, 6}) || !reflect.DeepEqual(values, countingFloats(0, 6)) {
+		t.Fatalf("%s is %s with %v and %v", tokens, r, offsets, values)
+	}
+
+	// One above this client's limit arrives as a head with its offsets, and loads.
+	want := dotnetRagged(dotnetRaggedWidth, 10, 0, 20, 10)
+	head := probe.TensorHead(large)
+	if head == nil || head.Ragged == nil || probe.Value(large) != nil ||
+		head.DescribeWithValues() != "Ragged<Float32>[4,~,256] with values Tensor<Float32>[40,256]" ||
+		!reflect.DeepEqual(head.Ragged.Offsets, [][]uint32{{0, 10, 10, 30, 40}}) {
+		t.Fatalf("%s arrived as %v, head %v", large, probe.Value(large), head)
+	}
+	loaded, err := probe.LoadValue(ctx, large, nil)
+	must(t, err)
+	offsets, values = floatRowsOf(t, loaded)
+	if !reflect.DeepEqual(offsets, want.Offsets[0]) || !reflect.DeepEqual(values, want.Values.Data) {
+		t.Fatalf("loaded %v and %d elements", offsets, len(values))
+	}
+	must(t, probe.UnloadTensor(large))
+
+	// Rows of the unloaded property: one run of its values tensor.
+	rows, err := probe.GetRows(ctx, large, 0, 2)
+	must(t, err)
+	wantRows, _ := want.Rows(0, 2)
+	offsets, values = floatRowsOf(t, rows)
+	if rows.String() != "Ragged<Float32>[2,~,256]" || !reflect.DeepEqual(offsets, []uint32{0, 10, 10}) ||
+		!reflect.DeepEqual(values, wantRows.(*data.RaggedTensor[float32]).Values.Data) {
+		t.Fatalf("rows 0 and 1 are %s with %v and %d elements", rows, offsets, len(values))
+	}
+	_, err = probe.GetRows(ctx, large, 3, 2)
+	errorIs(t, err, fmt.Sprintf("Property `%s` has 4 rows; GetRows cannot read 2 rows from row 3.", large))
+
+	// Rows written keep their lengths, and land in the node's rows.
+	revision, err := probe.SetRows(ctx, tokens, 1, data.RaggedFromRows([]float32{20, 21, 22}, []float32{23}))
+	must(t, err)
+	eventually(t, func() bool { return probe.Age(tokens) >= revision })
+	if _, values := floatRowsOf(t, probe.Value(tokens)); !reflect.DeepEqual(values, []float32{0, 1, 20, 21, 22, 23}) {
+		t.Fatalf("%s is %v after SetRows", tokens, values)
+	}
+	_, err = probe.SetRows(ctx, tokens, 1, data.RaggedFromRows([]float32{1}, []float32{2}))
+	errorIs(t, err, fmt.Sprintf("Item [0] has 1 entries where the offsets of `%s` give 3; SetRows keeps the row lengths.", tokens))
+
+	// A ragged value as the Value of a region write is refused by the node with ParseError.
+	_, err = c.Request(ctx, packet.SetPropertyRegion, probe.InstanceID(), uint16(p.Index), nil, []uint32{0, 0}, dotnetRagged(0, 1))
+	var refused *core.Error
+	if !errors.As(err, &refused) || refused.Type != core.Management || refused.Code != core.ParseError {
+		t.Fatalf("a ragged region value was answered with %v", err)
+	}
+
+	// Ragged arguments inline and leased (the values above the inline limit, the offsets inline
+	// with the head), and a result the node leases above this client's limit.
+	sum, err := probe.Invoke(ctx, totalName, dotnetRagged(0, 2, 3, 1))
+	must(t, err)
+	if !numberIs(sum, 15) {
+		t.Fatalf("%s of an inline ragged value is %v", totalName, sum)
+	}
+	ids := allocated(c)
+	sum, err = probe.Invoke(ctx, totalName, want)
+	must(t, err)
+	expected := 0.0
+	for _, v := range want.Values.Data {
+		expected += float64(v)
+	}
+	if !numberIs(sum, expected) || len(ids()) != 1 {
+		t.Fatalf("%s of a leased ragged value is %v (leased %v), want %v", totalName, sum, ids(), expected)
+	}
+	made, err := probe.Invoke(ctx, makeName, int32(3))
+	must(t, err)
+	offsets, values = floatRowsOf(t, made)
+	if !reflect.DeepEqual(offsets, []uint32{0, 0, 10, 30}) || !reflect.DeepEqual(values, countingFloats(0, 30*dotnetRaggedWidth)) {
+		t.Fatalf("%s gave %v and %d elements", makeName, offsets, len(values))
+	}
+	noLeasesLeft(t, c)
+}
+
+// DotnetRagged is what interop/RaggedClient.cs uses at sys/ragged.
+type DotnetRagged struct {
+	resource.Base
+	Tokens resource.Property[*data.RaggedTensor[float32]] `esiur:"tokens,regionwritable" tensor:"[*,~]"`
+	Large  resource.Property[*data.RaggedTensor[float32]] `esiur:"large,regionwritable" tensor:"[*,~,256]"`
+}
+
+func (*DotnetRagged) FunctionNames() map[string]string {
+	return map[string]string{"Total": "total", "Make": "make"}
+}
+
+// Total is the sum of the elements.
+func (*DotnetRagged) Total(x *data.RaggedTensor[float32]) float64 {
+	sum := 0.0
+	for _, v := range x.Values.Data {
+		sum += float64(v)
+	}
+	return sum
+}
+
+// Make is rows of 0, 10, 20, 0, ... entries of 256 elements.
+func (*DotnetRagged) Make(rows int32) *data.RaggedTensor[float32] {
+	lengths := make([]int, rows)
+	for i := range lengths {
+		lengths[i] = i % 3 * 10
+	}
+	return dotnetRagged(dotnetRaggedWidth, lengths...)
+}
+
+func TestEsiurDotnetClientExchangesRaggedTensorsWithAGoNode(t *testing.T) {
+	dll := dotnetInterop(t)
+	node := host(t, ServerConfig{})
+	r := &DotnetRagged{}
+	r.Tokens.Init(dotnetRagged(0, 2, 3, 1))
+	r.Large.Init(dotnetRagged(dotnetRaggedWidth, 10, 0, 20, 10))
+	must(t, node.warehouse.Put(context.Background(), "sys/ragged", r))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "dotnet", dll)
+	cmd.Env = append(os.Environ(), "ESIUR_INTEROP_CLIENT_ENDPOINT="+node.ws, "ESIUR_INTEROP_CLIENT_MODE=ragged")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the esiur-dotnet client failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	var printed []string
+	for _, line := range strings.Split(strings.ReplaceAll(stdout.String(), "\r", ""), "\n") {
+		if strings.HasPrefix(line, "ESIUR-DOTNET-RAGGED-") {
+			printed = append(printed, line)
+		}
+	}
+	want := []string{"ESIUR-DOTNET-RAGGED-PROPERTIES-OK", "ESIUR-DOTNET-RAGGED-ROWS-OK",
+		"ESIUR-DOTNET-RAGGED-CALLS-OK", "ESIUR-DOTNET-RAGGED-OK"}
+	if !reflect.DeepEqual(printed, want) {
+		t.Fatalf("the client printed %v, want %v:\n%s", printed, want, stdout.String())
+	}
+	// The rows the client wrote.
+	if got := r.Tokens.Get().Values.Data; !reflect.DeepEqual(got, []float32{0, 1, 10, 11, 12, 13}) {
+		t.Fatalf("the node has %v", got)
+	}
+}

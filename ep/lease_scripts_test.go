@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/esiur/esiur-go/core"
 	"github.com/esiur/esiur-go/data"
 	"github.com/esiur/esiur-go/packet"
 	"github.com/esiur/esiur-go/resource"
@@ -32,7 +34,9 @@ type liveLeaseFixture struct {
 			AlreadyInline         int64 `json:"alreadyInline"`
 		} `json:"limits"`
 		ByteLengths []int64 `json:"byteLengths"`
+		OffsetBytes []int64 `json:"offsetBytes"`
 		Leased      []bool  `json:"leased"`
+		Refused     bool    `json:"refused"`
 	} `json:"leaseChoices"`
 	LeaseScripts []leaseScript `json:"leaseScripts"`
 }
@@ -42,9 +46,10 @@ type leaseScript struct {
 	Side   string `json:"side"`
 	Opened bool   `json:"opened"`
 	Leases []struct {
-		LeaseID uint32 `json:"leaseId"`
-		Dtype   string `json:"dtype"`
-		Shape   []int  `json:"shape"`
+		LeaseID uint32       `json:"leaseId"`
+		Dtype   string       `json:"dtype"`
+		Shape   fixtureShape `json:"shape"`
+		Offsets [][]uint32   `json:"offsets"`
 	} `json:"leases"`
 	Limits struct {
 		MaximumAllocationSize int `json:"maximumAllocationSize"`
@@ -220,7 +225,7 @@ func expectErrorReply(t *testing.T, e *leaseScript, b []byte, callbackID uint32)
 
 func TestTheLeaseScriptsOfTheFixtureAgainstALiveConnection(t *testing.T) {
 	scripts := loadLiveLeaseFixture(t).LeaseScripts
-	if len(scripts) != 14 {
+	if len(scripts) != 15 {
 		t.Fatalf("the fixture has %d lease scripts", len(scripts))
 	}
 	for i := range scripts {
@@ -235,18 +240,39 @@ func TestTheLeaseScriptsOfTheFixtureAgainstALiveConnection(t *testing.T) {
 				if lease.Dtype != "float32" {
 					t.Fatalf("a lease of %s", lease.Dtype)
 				}
+				// A ragged lease serves its values tensor: the last offset of the last ragged
+				// dimension, then the sizes after it.
+				shape := []int(lease.Shape)
+				valuesShape := shape
+				if lease.Offsets != nil {
+					last := lease.Offsets[len(lease.Offsets)-1]
+					for k := len(shape) - 1; k >= 0; k-- {
+						if shape[k] == data.RaggedDim {
+							valuesShape = append([]int{int(last[len(last)-1])}, shape[k+1:]...)
+							break
+						}
+					}
+				}
 				count := 1
-				for _, n := range lease.Shape {
+				for _, n := range valuesShape {
 					count *= n
 				}
 				values := make([]float32, count)
 				for j := range values {
 					values[j] = float32(j) + 0.5
 				}
+				var source any = data.MustTensor(valuesShape, values)
+				if lease.Offsets != nil {
+					ragged, err := data.NewRaggedTensor(shape, lease.Offsets, source.(*data.Tensor[float32]))
+					must(t, err)
+					source = ragged
+				}
 				id := lease.LeaseID
 				hooks(c, func(l *leaseTables) { l.nextID = id })
-				if got := register(t, c, nil, data.MustTensor(lease.Shape, values)); !reflect.DeepEqual(got, []uint32{id}) {
-					t.Fatalf("registered %v, want %d", got, id)
+				ids, err := c.leases.registerOwnedLeases([]any{source}, nil)
+				must(t, err)
+				if !reflect.DeepEqual(ids, []uint32{id}) {
+					t.Fatalf("registered %v, want %d", ids, id)
 				}
 			}
 			owned := c.leases.ownedCount()
@@ -359,11 +385,35 @@ func TestTheLeaseChoicesOfTheFixtureAgainstALiveConnection(t *testing.T) {
 			c.mu.Unlock()
 			c.SetInlineTensorLimit(e.Limits.InlineTensorLimit)
 
+			// An item with offsets is a ragged value [rows,~] of UInt8 whose offsets take that
+			// many bytes, every element in its first row.
 			args := make([]any, len(e.ByteLengths))
 			for i, n := range e.ByteLengths {
-				args[i] = data.MustTensor([]int{int(n)}, make([]uint8, n))
+				elements := data.MustTensor([]int{int(n)}, make([]uint8, n))
+				args[i] = elements
+				if i < len(e.OffsetBytes) && e.OffsetBytes[i] > 0 {
+					list := make([]uint32, e.OffsetBytes[i]/4)
+					for k := 1; k < len(list); k++ {
+						list[k] = uint32(n)
+					}
+					ragged, err := data.NewRaggedTensor([]int{len(list) - 1, data.RaggedDim}, [][]uint32{list}, elements)
+					must(t, err)
+					args[i] = ragged
+				}
 			}
 			call := async(func() (any, error) { return c.Invoke(timeout(t), 7, 0, args...) })
+			if e.Refused {
+				// Sender rule 6: nothing is sent, and the call fails with ParserLimitExceeded.
+				_, err := call.wait(t)
+				var refused *core.Error
+				if !errors.As(err, &refused) || refused.Code != core.ParserLimitExceeded || refused.Type != core.Management {
+					t.Fatalf("the call failed with %v", err)
+				}
+				if !peer.quiet() {
+					t.Fatalf("the connection sent %x", peer.next())
+				}
+				return
+			}
 			p := readSent(t, peer.next())
 			read, err := c.Parser().ParseCallValue(p.Tdu.Bytes(), 0, 2, c.ownLeaseParity())
 			must(t, err)

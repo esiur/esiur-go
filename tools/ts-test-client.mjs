@@ -13,7 +13,9 @@
 // so the server's lease tables can be checked. With {quantized: true} it only uses the
 // QuantizedTensor members of sys/quantizer: it prints {"phase":"connected"} once it has the
 // resource and goes on after a line on stdin, so the node can watch the leases of the calls; then
-// it prints {"phase":"quantized", ...} and ends after a line on stdin.
+// it prints {"phase":"quantized", ...} and ends after a line on stdin. With {ragged: true} it only
+// uses the ragged tensors of sys/corpus and sys/large-corpus (docs/tensor-ragged.md), prints
+// {"phase":"ragged", ...} and ends after a line on stdin.
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -34,6 +36,7 @@ import { t } from "${root}/src/data/descriptors.ts";
 import { Tensor } from "${root}/src/data/Tensor.ts";
 import { QuantizedTensor } from "${root}/src/resource/QuantizedTensor.ts";
 import { TensorLease } from "${root}/src/protocol/EpConnectionLeases.ts";
+import { RaggedTensor } from "${root}/src/data/RaggedTensor.ts";
 
 const options = ${JSON.stringify(options)};
 // This client hosts the server account (so it can check the server) and proves its own identity.
@@ -167,6 +170,61 @@ if (options.quantized) {
     quantizer.record = new QuantizedTensor({
       Scale: scale(), Values: new Tensor(t.f8e4m3, [5], new Uint8Array([0x38, 0x7f, 0x80, 0x7e, 0x01])) });
     await sleep(200);
+  } catch (e) {
+    report.error = message(e);
+  }
+  print(report);
+  await new Promise((resolve) => {
+    process.stdin.once("data", resolve);
+    process.stdin.once("end", resolve);
+    process.stdin.resume();
+  });
+  connection.close();
+  process.exit(0);
+}
+if (options.ragged) {
+  // Ragged tensors with a node hosting a Corpus (docs/tensor-ragged.md): one report,
+  // {"phase":"ragged", ...}, then the client waits for a line on stdin, connected, and ends. A
+  // ragged value of [*,~] is reported as its rows.
+  const report = { phase: "ragged" };
+  const rowsOf = (v) => v instanceof RaggedTensor
+    ? Array.from({ length: v.rowCount }, (_, i) => Array.from(v.values.data.slice(v.offsets[0][i], v.offsets[0][i + 1]), Number))
+    : String(v);
+  const int32Rows = (start, lengths) => {
+    const offsets = [0];
+    for (const length of lengths) offsets.push(offsets[offsets.length - 1] + length);
+    const last = offsets[offsets.length - 1];
+    return new RaggedTensor(t.i32, [lengths.length, "~"], [Uint32Array.from(offsets)],
+      new Tensor(t.i32, [last], Int32Array.from({ length: last }, (_, i) => start + i)));
+  };
+  try {
+    const corpus = await connection.get("sys/corpus");
+    report.declared = corpus.template.properties.find((p) => p.name === "tokens").valueType.toString();
+    report.tokens = rowsOf(corpus.tokens);
+    // A region of the values tensor.
+    await corpus.fillTokens(1, 2, 10);
+    await sleep(200);
+    report.afterRegion = rowsOf(corpus.tokens);
+    // Ragged arguments and results, inline and leased, and a handle returned to its owner.
+    const x = int32Rows(5, [2, 0, 3]);
+    report.echo = rowsOf(await corpus.echo(x));
+    connection.inlineTensorLimit = 1;
+    report.count = await corpus.count(x);
+    report.keep = (await corpus.keep(x)) === x;
+    connection.inlineTensorLimit = 0;
+    // Rows, written with the lengths kept and refused with others.
+    await corpus.setRows("tokens", 1, [[-1]]);
+    report.setRows = String(true);
+    try {
+      await corpus.setRows("tokens", 0, [[1, 2]]);
+      report.badRows = "no error";
+    } catch (e) { report.badRows = message(e); }
+    // A ragged property as a head: its rows read by GetRows, then loaded.
+    const large = await connection.get("sys/large-corpus");
+    report.head = large.getTensorHead ? String(large.getTensorHead("tokens")) : "no getTensorHead";
+    report.rows = rowsOf(await large.getRows("tokens", 2, 2));
+    const loaded = await large.loadTensor("tokens");
+    report.loadedRows = loaded instanceof RaggedTensor ? loaded.rowCount : String(loaded);
   } catch (e) {
     report.error = message(e);
   }

@@ -51,6 +51,9 @@ func (f *HostedFunction) LeaseParameter(i int) bool {
 		return false
 	}
 	_, ok := data.TensorLeaseElementOf(f.Params[i])
+	if !ok {
+		_, ok = data.RaggedLeaseElementOf(f.Params[i])
+	}
 	return ok
 }
 
@@ -119,13 +122,19 @@ type FunctionTyper interface {
 // declaredType is the wire type of a property or event field: the type of its Go value, with
 // the shape its `tensor` tag declares. The tag is the shape alone ("[2,3]", "[*,768]") on a
 // *data.Tensor[E] field, whose element type is the one of E, and the whole type
-// ("Float32[2,3]") on a field that holds any tensor.
+// ("Float32[2,3]") on a field that holds any tensor. On a *data.RaggedTensor[E] field the shape
+// has a ragged dimension, `tensor:"[*,~,768]"` (docs/tensor-ragged.md); a field that holds any
+// value is declared ragged by a shape with "~" or by "Ragged<Int32>[*,~]".
 func declaredType(f reflect.StructField, vt reflect.Type, types *data.TypeRegistry) (data.Tru, error) {
 	tag, ok := f.Tag.Lookup("tensor")
 	if !ok {
 		return data.TruOf(vt, types), nil
 	}
 	element, typed := data.TensorElementOf(vt)
+	raggedElement, ragged := data.RaggedElementOf(vt)
+	if ragged {
+		element, typed = raggedElement, true
+	}
 	if !typed && vt.Kind() != reflect.Interface {
 		return nil, fmt.Errorf("esiur: %s is declared a tensor and holds %s; a tensor member holds a *data.Tensor", f.Name, vt)
 	}
@@ -133,11 +142,30 @@ func declaredType(f reflect.StructField, vt reflect.Type, types *data.TypeRegist
 	if typed && (text == "" || strings.HasPrefix(text, "[")) {
 		text = element.String() + text
 	}
-	declared, err := data.ParseTensorType(text)
+	if ragged && !strings.HasPrefix(text, "Ragged<") {
+		text = "Ragged<" + strings.Replace(text, "[", ">[", 1)
+		if !strings.Contains(text, ">") {
+			text += ">"
+		}
+	}
+	declared, err := data.ParseTensorDeclaration(text)
 	if err != nil {
 		return nil, fmt.Errorf("esiur: %s: %w", f.Name, err)
 	}
-	if typed && declared.Element != element {
+	var declaredElement data.TruIdentifier
+	switch d := declared.(type) {
+	case data.TensorType:
+		if ragged {
+			return nil, fmt.Errorf("esiur: %s holds a ragged tensor and is declared %s", f.Name, d)
+		}
+		declaredElement = d.Element
+	case data.RaggedType:
+		if typed && !ragged {
+			return nil, fmt.Errorf("esiur: %s holds a tensor and is declared %s", f.Name, d)
+		}
+		declaredElement = d.Element
+	}
+	if typed && declaredElement != element {
 		return nil, fmt.Errorf("esiur: %s holds %s elements and is declared %s", f.Name, element, declared)
 	}
 	return declared, nil
