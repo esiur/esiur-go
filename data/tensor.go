@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"unsafe"
 )
 
 // Tensors: an element type, a shape and the elements in row-major (C) order.
@@ -725,7 +726,29 @@ func put64[E ~uint64 | ~int64](values []E) []byte {
 	return out
 }
 
+// littleEndianHost reports a host whose integers and floats are stored little-endian, as the
+// elements of a tensor travel.
+var littleEndianHost = func() bool {
+	probe := uint16(1)
+	return *(*byte)(unsafe.Pointer(&probe)) == 1
+}()
+
+// copyElements is a new slice of the n elements whose bytes are b, in one copy of the bytes:
+// valid for one-byte elements on every host, and for wider ones where the host is
+// little-endian. Decoding element by element is about three times slower for a tensor of a few
+// MiB (BenchmarkDecodeTensor).
+func copyElements[E any](b []byte, n int) []E {
+	out := make([]E, n)
+	if n > 0 {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(out))), len(b)), b)
+	}
+	return out
+}
+
 func get16[E ~uint16 | ~int16](b []byte) []E {
+	if littleEndianHost {
+		return copyElements[E](b, len(b)/2)
+	}
 	out := make([]E, len(b)/2)
 	for i := range out {
 		out[i] = E(le16(b[2*i:]))
@@ -734,6 +757,9 @@ func get16[E ~uint16 | ~int16](b []byte) []E {
 }
 
 func get32[E ~uint32 | ~int32](b []byte) []E {
+	if littleEndianHost {
+		return copyElements[E](b, len(b)/4)
+	}
 	out := make([]E, len(b)/4)
 	for i := range out {
 		out[i] = E(le32(b[4*i:]))
@@ -742,6 +768,9 @@ func get32[E ~uint32 | ~int32](b []byte) []E {
 }
 
 func get64[E ~uint64 | ~int64](b []byte) []E {
+	if littleEndianHost {
+		return copyElements[E](b, len(b)/8)
+	}
 	out := make([]E, len(b)/8)
 	for i := range out {
 		out[i] = E(le64(b[8*i:]))
@@ -844,23 +873,11 @@ func decodeTensor(element TruIdentifier, shape []int, b []byte) AnyTensor {
 	case TruUInt8:
 		return &Tensor[uint8]{shape, append([]byte{}, b...)}
 	case TruFloat8E4M3:
-		d := make([]Float8E4M3, len(b))
-		for i, v := range b {
-			d[i] = Float8E4M3(v)
-		}
-		return &Tensor[Float8E4M3]{shape, d}
+		return &Tensor[Float8E4M3]{shape, copyElements[Float8E4M3](b, len(b))}
 	case TruFloat8E5M2:
-		d := make([]Float8E5M2, len(b))
-		for i, v := range b {
-			d[i] = Float8E5M2(v)
-		}
-		return &Tensor[Float8E5M2]{shape, d}
+		return &Tensor[Float8E5M2]{shape, copyElements[Float8E5M2](b, len(b))}
 	case TruInt8:
-		d := make([]int8, len(b))
-		for i, v := range b {
-			d[i] = int8(v)
-		}
-		return &Tensor[int8]{shape, d}
+		return &Tensor[int8]{shape, copyElements[int8](b, len(b))}
 	case TruUInt16:
 		return &Tensor[uint16]{shape, get16[uint16](b)}
 	case TruInt16:
@@ -878,11 +895,17 @@ func decodeTensor(element TruIdentifier, shape []int, b []byte) AnyTensor {
 	case TruInt64:
 		return &Tensor[int64]{shape, get64[int64](b)}
 	case TruFloat32:
+		if littleEndianHost {
+			return &Tensor[float32]{shape, copyElements[float32](b, len(b)/4)}
+		}
 		d := make([]float32, len(b)/4)
 		for i := range d {
 			d[i] = math.Float32frombits(le32(b[4*i:]))
 		}
 		return &Tensor[float32]{shape, d}
+	}
+	if littleEndianHost {
+		return &Tensor[float64]{shape, copyElements[float64](b, len(b)/8)}
 	}
 	d := make([]float64, len(b)/8)
 	for i := range d {

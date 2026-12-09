@@ -93,6 +93,22 @@
   handle API whole.
 - **Breaking for previews.** An earlier preview such as v0.2.0-rc.1 rejects a tensor of `0x1A` or
   `0x1B` and cannot decode TypeDef `0xFFFFFFFFFFFFFF01`.
+- **Received tensors decode in one copy** (workstream D of `docs/ml-roadmap.md` of esiur-dotnet;
+  no wire change). The elements were converted one by one on every host. On a little-endian host,
+  and for one-byte elements on every host, they are now copied as bytes into the new slice
+  (`unsafe.Slice`); a big-endian host still converts each element, and `Bool` is still read one
+  by one, since a Go `bool` must be 0 or 1. The tensor keeps its own elements, as before.
+  `BenchmarkDecodeTensor` against `BenchmarkCopyTensorBytes`, the floor of allocating and copying
+  the bytes (`go test ./data -run '^$' -bench Tensor`, i7-14700K, Windows 11, Go 1.27.3):
+
+  | Tensor | Before | After | Allocate and copy |
+  |---|---|---|---|
+  | `Float32[1M]` (4 MiB) | 786 µs | 316 µs | 240 µs |
+  | `Int8[8M]` (8 MiB) | 1 874 µs | 820 µs | 486 µs |
+  | `Float64[1M]` (8 MiB) | 1 163 µs | 845 µs | 477 µs |
+  | `Int16[4M]` (8 MiB) | 2 495 µs | 873 µs | 484 µs |
+
+  The rest of "After" is the zeroing that `make` does before the copy.
 
 ## v0.2.0-rc.1
 
