@@ -507,6 +507,19 @@ func (p *Parser) BuildRecord(def *TypeDefinition, values []any) (any, error) {
 		}
 		return out, nil
 	}
+	if def.GoType == typeQuantizedTensor {
+		// A field that stands for a tensor not loaded yet (a lease) is not a record's value: the
+		// record stays a LeasedRecord.
+		for i, prop := range def.Properties {
+			switch values[i].(type) {
+			case *LeaseRef, *TensorHead, TensorLoader:
+				return nil, convertErr(values[i], def.GoType.FieldByIndex(prop.field).Type)
+			}
+		}
+		// Decoded as it is: a field that does not fit is judged by rule 0 where the record meets
+		// a member, not refused here.
+		return quantizedFromFields(values), nil
+	}
 	out := reflect.New(def.GoType).Elem()
 	for i, prop := range def.Properties {
 		var field reflect.Value

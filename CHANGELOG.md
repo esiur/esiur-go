@@ -76,6 +76,10 @@
   definition a peer sends for an id in the range is refused, and so are `RemoteType64` with such
   an id and an id with no built-in definition. `Add` and `RegisterRecord` refuse an id in the
   range and the name `Esiur.QuantizedTensor`.
+- **Rule 0 of `QuantizedTensor` validation.** `Axis`, `BlockSize`, `Packing` and `Width` are
+  judged by value before the other rules: any integer type in its declared range passes, and
+  anything else is refused with ``QuantizedTensor `Packing` must be an integer from 0 to 255, not
+  300.`` and the like. The fixture gains `quantizedFields` (9 entries, 1019 in all). A record whose integer fields were sent as other types used to fail to parse or to be read as 0; it now decodes, keeps its fields as decoded (composed back unchanged), and is refused with the rule's message.
 - **Validation at the member boundary.** `(*QuantizedTensor).Validate` checks the shapes and
   element types of the fields, never the elements, and returns a `*data.QuantizedTensorError`
   (which unwraps to a `TensorDeclarationError`) with the rule's message; `data.ValidateQuantized`

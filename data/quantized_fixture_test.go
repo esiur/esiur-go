@@ -2,6 +2,7 @@ package data
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -107,6 +108,15 @@ type quantizedFixture struct {
 			Notification    string           `json:"notification"`
 		} `json:"outcomes"`
 	} `json:"quantizedRejects"`
+	QuantizedFields []struct {
+		Name        string  `json:"name"`
+		Hex         string  `json:"hex"`
+		Message     *string `json:"message"`
+		Dequantized *struct {
+			Shape []int  `json:"shape"`
+			Data  string `json:"data"`
+		} `json:"dequantized"`
+	} `json:"quantizedFields"`
 }
 
 func loadQuantizedFixture(t *testing.T) *quantizedFixture {
@@ -712,5 +722,112 @@ func TestQuantizedRejectsOfTheFixture(t *testing.T) {
 	}
 	if kinds["record"] < 15 || kinds["nested"] == 0 || kinds["reference"] < 2 {
 		t.Fatalf("the rejects are %v", kinds)
+	}
+}
+
+// Rule 0: the integer fields sent as other types. The parser decodes the record whatever its
+// fields hold; the rule judges the values that were sent, and a refused record composes back as
+// it was received.
+func TestQuantizedFieldsOfTheFixture(t *testing.T) {
+	entries := loadQuantizedFixture(t).QuantizedFields
+	refused, accepted := 0, 0
+	for _, e := range entries {
+		t.Run(e.Name, func(t *testing.T) {
+			read := mustParse(t, unhex(t, e.Hex))
+			back, ok := read.(QuantizedTensor)
+			if !ok {
+				t.Fatalf("read as %T", read)
+			}
+			err := back.Validate()
+			if e.Message == nil {
+				accepted++
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := ValidateQuantized(read); err != nil {
+					t.Fatal(err)
+				}
+				real, err := back.Dequantize()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if e.Dequantized == nil || !reflect.DeepEqual(real.Shape, append([]int{}, e.Dequantized.Shape...)) ||
+					hex.EncodeToString(real.Bytes()) != e.Dequantized.Data {
+					t.Fatalf("dequantizes to %v %x", real.Shape, real.Bytes())
+				}
+				return
+			}
+			refused++
+			message := *e.Message
+			var refusal *QuantizedTensorError
+			var declaration *TensorDeclarationError
+			if err == nil || err.Error() != message || !errors.As(err, &refusal) || !errors.As(err, &declaration) {
+				t.Fatalf("validates with %v, want %q", err, message)
+			}
+			for _, value := range []any{back, &back} {
+				if err := ValidateQuantized(value); err == nil || err.Error() != message {
+					t.Fatalf("ValidateQuantized(%T) is %v", value, err)
+				}
+			}
+			if _, err := back.Dequantize(); err == nil || err.Error() != message {
+				t.Fatalf("dequantizes with %v", err)
+			}
+			// Composed back as it was received, by value and by reference.
+			for _, value := range []any{back, &back} {
+				if got := hex.EncodeToString(MustCompose(value)); got != e.Hex {
+					t.Fatalf("composes to\n%s, want\n%s", got, e.Hex)
+				}
+			}
+			// As a leased record, the same fields give the same refusal, before anything loads.
+			wire := back.wireFields()
+			if wire == nil {
+				t.Fatal("the decoded fields were not kept")
+			}
+			def, _ := WellKnownByID(QuantizedTensorTypeDefID)
+			leased := &LeasedRecord{Definition: def.Definition, Values: append([]any{}, wire...)}
+			if err := ValidateQuantized(leased); err == nil || err.Error() != message {
+				t.Fatalf("the leased record validates with %v", err)
+			}
+			if _, err := QuantizedTensorFromLeased(context.Background(), leased); err == nil || err.Error() != message {
+				t.Fatalf("FromLeased with %v", err)
+			}
+			// A field changed in code makes the record its own fields again.
+			changed := back
+			changed.BlockSize++
+			if changed.wireFields() != nil || back.wireFields() == nil {
+				t.Fatal("a changed record still holds the decoded fields")
+			}
+			if err := changed.Validate(); err != nil && err.Error() == message {
+				t.Fatalf("the changed record is refused by the decoded fields: %v", err)
+			}
+		})
+	}
+	if refused != 7 || accepted != 2 {
+		t.Fatalf("%d refused and %d accepted entries in quantizedFields", refused, accepted)
+	}
+}
+
+// A record built in code with typed fields always passes rule 0, and a decoded record whose
+// fields fit keeps none as they were sent.
+func TestQuantizedTypedFieldsPassRuleZero(t *testing.T) {
+	axis := uint8(255)
+	q := &QuantizedTensor{Axis: &axis, BlockSize: math.MaxUint32, Packing: 255, Width: math.MaxUint32}
+	if f, err := q.fields(); err != nil || *f.axis != 255 || f.blockSize != math.MaxUint32 || f.packing != 255 {
+		t.Fatalf("%+v %v", f, err)
+	}
+	for _, c := range []struct {
+		value any
+		text  string
+	}{{true, "true"}, {1.5, "1.5"}, {"4", "4"}, {math.Inf(1), "+Inf"}, {Int128{Hi: 1}, "18446744073709551616"},
+		{float32(-2), "-2"}, {1e20, "100000000000000000000"}} {
+		_, _, err := ruleZeroField("Width", c.value, math.MaxUint32, false)
+		if err == nil || err.Error() != "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not "+c.text+"." {
+			t.Fatalf("%T %v: %v", c.value, c.value, err)
+		}
+	}
+	for _, value := range []any{UInt128{Lo: 4}, Int128{Lo: 4}, float32(4), float64(4), int8(4), uint64(4), int(4)} {
+		if n, _, err := ruleZeroField("Width", value, math.MaxUint32, false); err != nil || n != 4 {
+			t.Fatalf("%T: %d %v", value, n, err)
+		}
 	}
 }

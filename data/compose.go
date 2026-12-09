@@ -385,6 +385,12 @@ func (c *Composer) defined(value any, def *TypeDefinition, depth int) *ctdu {
 	if !rv.IsValid() {
 		return fixed(IDNull, nil)
 	}
+	if def.GoType == typeQuantizedTensor {
+		// A decoded record that keeps its fields as they were sent is written as it was received.
+		if wire := quantizedWireValues(value); wire != nil {
+			return c.record(def, wire, depth)
+		}
+	}
 	values := make([]any, len(def.Properties))
 	for i, prop := range def.Properties {
 		if prop.field != nil {

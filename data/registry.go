@@ -256,6 +256,9 @@ func (r *TypeRegistry) RecordValues(value any) (*TypeDefinition, []any, bool) {
 	if !rv.IsValid() {
 		return nil, nil, false
 	}
+	if wire := quantizedWireValues(value); wire != nil && def.GoType == typeQuantizedTensor {
+		return def, append([]any{}, wire...), true
+	}
 	values := make([]any, len(def.Properties))
 	for i, prop := range def.Properties {
 		if prop.field != nil {

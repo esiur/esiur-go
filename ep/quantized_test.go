@@ -409,7 +409,6 @@ func panicOf(f func()) (recovered any) {
 }
 
 func TestTheQuantizedRejectsOfTheFixtureAtEveryMemberBoundary(t *testing.T) {
-	valid, _ := fp8Records(data.TruFloat8E4M3)
 	records := 0
 	for _, e := range loadQuantizedRejects(t) {
 		e := e
@@ -419,11 +418,36 @@ func TestTheQuantizedRejectsOfTheFixtureAtEveryMemberBoundary(t *testing.T) {
 		records++
 		t.Run(e.Name, func(t *testing.T) {
 			checkRejectOutcomes(t, &e)
-			message := *e.Message
-			record := rejectedRecord(t, &e)
-			if err := record.Validate(); err == nil || err.Error() != message {
-				t.Fatalf("Validate: %v", err)
+			rejectedAtEveryMemberBoundary(t, &e)
+		})
+	}
+	if records != 21 {
+		t.Fatalf("%d record entries in quantizedRejects", records)
+	}
+}
+
+// The records of quantizedFields that rule 0 refuses (an integer field sent as another type, out
+// of range or Null) decode, and have the outcomes of quantizedRejects at every member boundary:
+// the node refuses one sent unchecked as an argument with the rule's message, not a conversion
+// error. Those it accepts travel as an argument and are taken.
+func TestTheQuantizedFieldsOfTheFixtureAtEveryMemberBoundary(t *testing.T) {
+	raw, err := os.ReadFile("../data/testdata/tensor-v1.json")
+	must(t, err)
+	var f struct {
+		QuantizedFields []quantizedReject `json:"quantizedFields"`
+	}
+	must(t, json.Unmarshal(raw, &f))
+	refused, accepted := 0, 0
+	for _, e := range f.QuantizedFields {
+		e := e
+		t.Run(e.Name, func(t *testing.T) {
+			if e.Message != nil {
+				refused++
+				rejectedAtEveryMemberBoundary(t, &e)
+				return
 			}
+			accepted++
+			valid, _ := fp8Records(data.TruFloat8E4M3)
 			node, q := hostQuantizer(t, ServerConfig{}, func(q *Quantizer) { q.Record.Init(valid) })
 			ctx := timeout(t)
 			c, err := Connect(ctx, node.tcp, Config{})
@@ -431,71 +455,98 @@ func TestTheQuantizedRejectsOfTheFixtureAtEveryMemberBoundary(t *testing.T) {
 			defer c.Close()
 			quantizer, err := c.Get(ctx, "sys/quantizer")
 			must(t, err)
-			function := func(name string) int {
-				f, _ := quantizer.TypeDef().FindFunction(name)
-				return f.Index
-			}
-
-			// On send, before anything is stored or sent: a property, an event, the arguments of
-			// a call and a remote property.
-			var refused *data.QuantizedTensorError
-			if err := q.Record.TrySet(record); !errors.As(err, &refused) || err.Error() != message || q.Record.Get() != valid {
-				t.Fatalf("a property took it: %v", err)
-			}
-			if err := q.Anything.TrySet(*record); !errors.As(err, &refused) || err.Error() != message || q.Anything.Get() != nil {
-				t.Fatalf("a Dynamic property took it: %v", err)
-			}
-			if r := panicOf(func() { q.Record.Set(record) }); r == nil || r.(error).Error() != message {
-				t.Fatalf("Set panicked with %v", r)
-			}
-			if r := panicOf(func() { q.Changed.Emit(record) }); r == nil || r.(error).Error() != message {
-				t.Fatalf("Emit panicked with %v", r)
-			}
-			if _, err := quantizer.Invoke(ctx, "take", record); !errors.As(err, &refused) || err.Error() != message {
-				t.Fatalf("the proxy sent the argument: %v", err)
-			}
-			_, err = c.Invoke(ctx, quantizer.InstanceID(), function("take"), record)
-			quantizedRefusalOf(t, "the connection sent the argument", err, message)
-			if errors.As(err, &refused) == false {
-				t.Fatal("the refusal does not carry the QuantizedTensorError")
-			}
-			if err := quantizer.Set(ctx, "record", record); !errors.As(err, &refused) || err.Error() != message {
-				t.Fatalf("the proxy wrote the property: %v", err)
-			}
-
-			// On receipt by the node: an argument and a written property, sent unchecked as by a
-			// peer that does not check; the function does not run, the property keeps its value.
-			_, err = c.sendCall(ctx, packet.InvokeFunction, []any{quantizer.InstanceID(), uint16(function("take"))}, []any{record}, CallOptions{}, false)
-			quantizedRefusalOf(t, "the node took the argument", err, message)
-			property, _ := quantizer.TypeDef().FindProperty("record")
-			err = c.SetProperty(ctx, quantizer.InstanceID(), property.Index, rejectedRecord(t, &e))
-			quantizedRefusalOf(t, "the node took the written property", err, message)
-			if q.takenCount() != 0 || q.Record.Get() != valid {
-				t.Fatal("the node used the record")
-			}
-
-			// A return value: the node answers Execution RuntimeException.
-			q.mu.Lock()
-			q.give = rejectedRecord(t, &e)
-			q.mu.Unlock()
-			_, err = quantizer.Invoke(ctx, "give")
-			quantizedRefusalOf(t, "the node returned the record", err, message)
-
-			// A record nested in another value is checked on neither side.
-			nested, err := quantizer.Invoke(ctx, "nest", []any{rejectedRecord(t, &e)})
+			take, _ := quantizer.TypeDef().FindFunction("take")
+			record := rejectedRecord(t, &e)
+			_, err = c.sendCall(ctx, packet.InvokeFunction, []any{quantizer.InstanceID(), uint16(take.Index)}, []any{record}, CallOptions{}, false)
 			must(t, err)
-			if items, ok := nested.([]any); !ok || len(items) != 1 {
-				t.Fatalf("nest answered %#v", nested)
-			} else {
-				sameRecord(t, "the nested record", items[0], rejectedRecord(t, &e))
+			if q.takenCount() != 1 {
+				t.Fatal("the node did not take the record")
 			}
-
-			rejectedOnReceipt(t, &e)
 		})
 	}
-	if records != 21 {
-		t.Fatalf("%d record entries in quantizedRejects", records)
+	if refused != 7 || accepted != 2 {
+		t.Fatalf("%d refused and %d accepted entries in quantizedFields", refused, accepted)
 	}
+}
+
+// rejectedAtEveryMemberBoundary checks a record that breaks a rule, decoded from the entry's hex,
+// at every member boundary: refused on send, refused by the node on receipt, refused as a return
+// value, unchecked when nested, and refused where a caller and a proxy receive it.
+func rejectedAtEveryMemberBoundary(t *testing.T, e *quantizedReject) {
+	t.Helper()
+	valid, _ := fp8Records(data.TruFloat8E4M3)
+	message := *e.Message
+	record := rejectedRecord(t, e)
+	if err := record.Validate(); err == nil || err.Error() != message {
+		t.Fatalf("Validate: %v", err)
+	}
+	node, q := hostQuantizer(t, ServerConfig{}, func(q *Quantizer) { q.Record.Init(valid) })
+	ctx := timeout(t)
+	c, err := Connect(ctx, node.tcp, Config{})
+	must(t, err)
+	defer c.Close()
+	quantizer, err := c.Get(ctx, "sys/quantizer")
+	must(t, err)
+	function := func(name string) int {
+		f, _ := quantizer.TypeDef().FindFunction(name)
+		return f.Index
+	}
+
+	// On send, before anything is stored or sent: a property, an event, the arguments of
+	// a call and a remote property.
+	var refused *data.QuantizedTensorError
+	if err := q.Record.TrySet(record); !errors.As(err, &refused) || err.Error() != message || q.Record.Get() != valid {
+		t.Fatalf("a property took it: %v", err)
+	}
+	if err := q.Anything.TrySet(*record); !errors.As(err, &refused) || err.Error() != message || q.Anything.Get() != nil {
+		t.Fatalf("a Dynamic property took it: %v", err)
+	}
+	if r := panicOf(func() { q.Record.Set(record) }); r == nil || r.(error).Error() != message {
+		t.Fatalf("Set panicked with %v", r)
+	}
+	if r := panicOf(func() { q.Changed.Emit(record) }); r == nil || r.(error).Error() != message {
+		t.Fatalf("Emit panicked with %v", r)
+	}
+	if _, err := quantizer.Invoke(ctx, "take", record); !errors.As(err, &refused) || err.Error() != message {
+		t.Fatalf("the proxy sent the argument: %v", err)
+	}
+	_, err = c.Invoke(ctx, quantizer.InstanceID(), function("take"), record)
+	quantizedRefusalOf(t, "the connection sent the argument", err, message)
+	if errors.As(err, &refused) == false {
+		t.Fatal("the refusal does not carry the QuantizedTensorError")
+	}
+	if err := quantizer.Set(ctx, "record", record); !errors.As(err, &refused) || err.Error() != message {
+		t.Fatalf("the proxy wrote the property: %v", err)
+	}
+
+	// On receipt by the node: an argument and a written property, sent unchecked as by a
+	// peer that does not check; the function does not run, the property keeps its value.
+	_, err = c.sendCall(ctx, packet.InvokeFunction, []any{quantizer.InstanceID(), uint16(function("take"))}, []any{record}, CallOptions{}, false)
+	quantizedRefusalOf(t, "the node took the argument", err, message)
+	property, _ := quantizer.TypeDef().FindProperty("record")
+	err = c.SetProperty(ctx, quantizer.InstanceID(), property.Index, rejectedRecord(t, e))
+	quantizedRefusalOf(t, "the node took the written property", err, message)
+	if q.takenCount() != 0 || q.Record.Get() != valid {
+		t.Fatal("the node used the record")
+	}
+
+	// A return value: the node answers Execution RuntimeException.
+	q.mu.Lock()
+	q.give = rejectedRecord(t, e)
+	q.mu.Unlock()
+	_, err = quantizer.Invoke(ctx, "give")
+	quantizedRefusalOf(t, "the node returned the record", err, message)
+
+	// A record nested in another value is checked on neither side.
+	nested, err := quantizer.Invoke(ctx, "nest", []any{rejectedRecord(t, e)})
+	must(t, err)
+	if items, ok := nested.([]any); !ok || len(items) != 1 {
+		t.Fatalf("nest answered %#v", nested)
+	} else {
+		sameRecord(t, "the nested record", items[0], rejectedRecord(t, e))
+	}
+
+	rejectedOnReceipt(t, e)
 }
 
 // scriptedQuantizer is a proxy, over a scripted peer, of a resource whose property 0 `record` is a
