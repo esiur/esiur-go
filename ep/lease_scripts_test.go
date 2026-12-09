@@ -233,7 +233,7 @@ func TestTheLeaseScriptsOfTheFixtureAgainstALiveConnection(t *testing.T) {
 		t.Run(e.Name, func(t *testing.T) {
 			peer, probe := scriptConnection(t, e)
 			c := peer.c
-			ctx := timeout(t)
+			ctx := untimed(t)
 
 			// The owner's leases, under the ids of the script: result leases of elements i+0.5.
 			for _, lease := range e.Leases {

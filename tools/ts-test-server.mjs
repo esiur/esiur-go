@@ -4,7 +4,7 @@
 // line, and runs until stdin closes. sys/large has a tensor that is larger than the limits the
 // interop tests give a client, and takes region writes. sys/model also has functions that take
 // and return tensors above the limits, which are leased. sys/quant has FP8 and QuantizedTensor
-// members. sys/corpus has ragged tensors (docs/tensor-ragged.md): a small property, one larger than
+// members. sys/timed has functions that take their time, for the deadlines of calls. sys/corpus has ragged tensors (docs/tensor-ragged.md): a small property, one larger than
 // the limits the interop tests give a client, and functions that take and return ragged values.
 // Usage: node tools/ts-test-server.mjs [path-to-esiur-ts] [options-json]
 // options: {inlineTensorLimit} (the EpServer option of that name).
@@ -236,6 +236,29 @@ class Corpus extends Resource {
   }
 }
 
+// Functions that take their time (docs/call-deadline.md). wait ends early when its call is over;
+// stubborn runs on and returns a tensor; report is what became of their calls.
+class Timed extends Resource {
+  calls: Record<string, unknown>[] = [];
+  @Export(t.string, [t.i32], { context: true }) async wait(milliseconds: number, call: any): Promise<string> {
+    const entry: Record<string, unknown> = { timeLeft: call.timeLeft ?? null };
+    this.calls.push(entry);
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, milliseconds);
+      call.signal.addEventListener("abort", () => { entry.code = call.signal.reason?.code; clearTimeout(timer); resolve(); });
+    });
+    return "waited";
+  }
+  @Export(t.tensor(t.f32), [t.i32]) async stubborn(milliseconds: number): Promise<Tensor> {
+    await new Promise((resolve) => setTimeout(resolve, milliseconds));
+    this.calls.push({ stubborn: true });
+    return new Tensor(t.f32, [8, 8], new Float32Array(64));
+  }
+  @Export(t.string) report(): string {
+    return JSON.stringify(this.calls);
+  }
+}
+
 const warehouse = new Warehouse();
 warehouse.registerManager(new AllowAll() as never, true);
 warehouse.registerAuthenticationProvider(new Accounts());
@@ -247,6 +270,7 @@ await warehouse.put("sys/model", new Model());
 await warehouse.put("sys/large", new Large());
 await warehouse.put("sys/quant", new Quant());
 await warehouse.put("sys/corpus", new Corpus());
+await warehouse.put("sys/timed", new Timed());
 await warehouse.open();
 // Two resources that refer to each other.
 greeter.partner = other;

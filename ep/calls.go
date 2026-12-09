@@ -46,10 +46,12 @@ type CallOptions struct {
 type callState struct {
 	options CallOptions
 	// ctx is the caller's: a leased result is loaded under it.
-	ctx    context.Context
-	once   sync.Once
-	mu     sync.Mutex
-	pinned []AnyTensorLease
+	ctx context.Context
+	// deadline is true when the request carried what was left of ctx's (docs/call-deadline.md).
+	deadline bool
+	once     sync.Once
+	mu       sync.Mutex
+	pinned   []AnyTensorLease
 	// outcome is what came first once the reply is taken: the caller giving up (callAbandoned) or
 	// the result being handed over (callDelivered). A Leased reply parsed as the caller gives up
 	// is released, never handed to nobody ("Caller", step 3).
@@ -123,7 +125,9 @@ func (c *Connection) StaticCallLeased(ctx context.Context, typeID uint64, index 
 // head may be are leased by the sender's rule; a handle of another connection is loaded first and
 // a handle of this session is returned to its owner ("Sender: head or inline"). The leases are
 // registered before the request is sent and end with the call, after the returns to owner of its
-// ending reply are resolved. A ctx that ends while the call is pending gives it up.
+// ending reply are resolved. A ctx that ends while the call is pending gives it up; one that has
+// ended sends nothing. The time left of a ctx with a deadline is sent as the last item, Deadline
+// (docs/call-deadline.md), so the node does not run a call nobody waits for.
 func (c *Connection) call(ctx context.Context, action uint8, target []any, args any, options CallOptions) (any, error) {
 	return c.sendCall(ctx, action, target, args, options, true)
 }
@@ -131,6 +135,9 @@ func (c *Connection) call(ctx context.Context, action uint8, target []any, args 
 // sendCall is call; with check false, a QuantizedTensor argument is sent unchecked, as a peer
 // that does not check it would send it.
 func (c *Connection) sendCall(ctx context.Context, action uint8, target []any, args any, options CallOptions, check bool) (any, error) {
+	if err := contextEnded(ctx); err != nil {
+		return nil, err
+	}
 	if !c.IsConnected() {
 		return nil, core.ManagementError(core.HostNotReachable, "Connection is not available.")
 	}
@@ -196,7 +203,12 @@ func (c *Connection) sendCall(ctx context.Context, action uint8, target []any, a
 		}
 		arguments = indexed
 	}
-	value, _, err := c.Composer().ComposeCallRequest(target, arguments, c.ownLeaseParity())
+	deadline, err := deadlineOf(ctx)
+	if err != nil {
+		return fail(err)
+	}
+	state.deadline = deadline != nil
+	value, _, err := c.Composer().ComposeCallRequestWithin(target, arguments, c.ownLeaseParity(), deadline)
 	if err != nil {
 		return fail(composeFailure(err))
 	}
@@ -837,8 +849,10 @@ func (c *Connection) releaseLeasedReply(tdu *data.ParsedTdu) {
 type servedCall struct {
 	// session is the one the call arrived on: nothing is answered or leased once it has ended.
 	session *leaseSession
-	args    []any
-	end     func()
+	// deadline answers the call when it passes; nothing else does then.
+	deadline *servedDeadline
+	args     []any
+	end      func()
 }
 
 // bindCall binds the arguments of a call this node serves, once its managers passed
@@ -846,19 +860,22 @@ type servedCall struct {
 // checked against its declaration, the parameter's declared maximum and what a tensor here holds,
 // before any read; the heads to load are admitted against MaximumArgumentLoad and loaded. A
 // *TensorLease[E] parameter gets the handle, every other one the loaded tensor. A failure is
-// answered here and nil returned, and so is a call whose session ended, which is not answered.
-func (h *hostedSession) bindCall(ctx context.Context, callbackID uint32, function *resource.HostedFunction, read *data.CallRequestRead, session *leaseSession) *servedCall {
+// answered here and nil returned, and so is a call whose session ended, which is not answered, and
+// one whose deadline passed, which is answered by that and whose loads stop.
+func (h *hostedSession) bindCall(ctx context.Context, callbackID uint32, function *resource.HostedFunction, read *data.CallRequestRead, session *leaseSession, deadline *servedDeadline) *servedCall {
 	c := h.conn
 	t := c.leases
 	answer := func(err error) *servedCall {
-		// A call whose connection closed while it loaded is not answered.
-		if t.isSession(session) {
+		// A call whose connection closed while it loaded is not answered, nor is one again whose
+		// deadline passed.
+		if t.isSession(session) && deadline.settle() {
 			h.answerError(callbackID, err)
 		}
 		return nil
 	}
-	// A call whose session ended while its managers ran is dropped, unanswered.
-	if !t.isSession(session) {
+	// A call whose session ended while its managers ran is dropped, unanswered, and one whose
+	// deadline passed meanwhile is answered by that.
+	if !t.isSession(session) || deadline.pass() {
 		return nil
 	}
 
@@ -907,9 +924,11 @@ func (h *hostedSession) bindCall(ctx context.Context, callbackID uint32, functio
 	var held []argumentHandle
 	var admission *leaseAdmission
 	var once sync.Once
-	call := &servedCall{session: session}
+	stopReads := func() bool { return true }
+	call := &servedCall{session: session, deadline: deadline}
 	call.end = func() {
 		once.Do(func() {
+			stopReads()
 			handles := make([]AnyTensorLease, len(held))
 			for i, a := range held {
 				handles[i] = a.handle
@@ -931,6 +950,16 @@ func (h *hostedSession) bindCall(ctx context.Context, callbackID uint32, functio
 		}
 		held = append(held, argumentHandle{ref, handle})
 		bound[ref] = handle
+	}
+
+	// At the deadline the loads fail, and what a running function reads from its handles. The
+	// handles and the admission are the function's until it returns.
+	if len(held) > 0 && deadline.isSet() {
+		handles := make([]AnyTensorLease, len(held))
+		for i, a := range held {
+			handles[i] = a.handle
+		}
+		stopReads = deadline.whenPassed(func() { t.stopReads(handles) })
 	}
 
 	// Admission and loads; a handle parameter allocates only what it reads.
@@ -955,7 +984,7 @@ func (h *hostedSession) bindCall(ctx context.Context, callbackID uint32, functio
 			bound[a.ref] = tensors[i]
 		}
 	}
-	if !t.isSession(session) {
+	if !t.isSession(session) || deadline.pass() {
 		call.end()
 		return nil
 	}
@@ -1035,14 +1064,18 @@ func (h *hostedSession) checkArgumentHead(function *resource.HostedFunction, ref
 // Leased, the leases registered before it is sent, and Completed otherwise. A result lease past
 // this side's bounds is not created and the answer is Execution ParserLimitExceeded, as for a
 // result too large to send. The call ends after the reply. A call whose session ended is not
-// answered, and nothing of its result is leased.
+// answered, and nothing of its result is leased; nor is one whose deadline passed, which has been.
 func (h *hostedSession) sendCallResult(ctx context.Context, callbackID uint32, result any, call *servedCall) {
 	c := h.conn
 	defer call.end()
-	if !c.leases.isSession(call.session) {
+	if !c.leases.isSession(call.session) || call.deadline.pass() {
 		return
 	}
 	loaded, err := c.loadForeignHandles(ctx, []any{result})
+	// What follows answers the call: its deadline does not any more.
+	if !call.deadline.settle() {
+		return
+	}
 	if err != nil {
 		h.refuseResult(callbackID, err)
 		return

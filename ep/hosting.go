@@ -51,24 +51,21 @@ func refuse(code core.ExceptionCode, format string, args ...any) *refusal {
 
 type handlerFunc func(h *hostedSession, callbackID uint32, tdu *data.ParsedTdu) error
 
-// Handlers that may run user code or wait on the peer run on their own goroutine; the others run
-// in order on the reader, as esiur-ts runs them.
-var hostedHandlers = map[uint8]struct {
-	fn    handlerFunc
-	async bool
-}{
-	packet.AttachResource:      {(*hostedSession).attach, false},
-	packet.DetachResource:      {(*hostedSession).detach, false},
-	packet.GetResourceIDByLink: {(*hostedSession).resourceIDByLink, false},
-	packet.TypeDefByID:         {(*hostedSession).typeDefByID, false},
-	packet.TypeDefByResourceID: {(*hostedSession).typeDefByResourceID, false},
-	packet.InvokeFunction:      {nil, true}, // invoke, which takes the lease session (see run)
-	packet.StaticCall:          {(*hostedSession).staticCall, true},
-	packet.SetProperty:         {(*hostedSession).setProperty, false},
-	packet.SetPropertyRegion:   {(*hostedSession).setPropertyRegion, false},
-	packet.GetPropertyRegion:   {(*hostedSession).getPropertyRegion, false},
-	packet.Subscribe:           {(*hostedSession).subscribe, false},
-	packet.Unsubscribe:         {(*hostedSession).unsubscribe, false},
+// The handlers run in order on the reader, as esiur-ts runs them, but for the calls, which may run
+// user code or wait on the peer and run on their own goroutine (serveCall).
+var hostedHandlers = map[uint8]handlerFunc{
+	packet.AttachResource:      (*hostedSession).attach,
+	packet.DetachResource:      (*hostedSession).detach,
+	packet.GetResourceIDByLink: (*hostedSession).resourceIDByLink,
+	packet.TypeDefByID:         (*hostedSession).typeDefByID,
+	packet.TypeDefByResourceID: (*hostedSession).typeDefByResourceID,
+	packet.InvokeFunction:      nil,
+	packet.StaticCall:          nil,
+	packet.SetProperty:         (*hostedSession).setProperty,
+	packet.SetPropertyRegion:   (*hostedSession).setPropertyRegion,
+	packet.GetPropertyRegion:   (*hostedSession).getPropertyRegion,
+	packet.Subscribe:           (*hostedSession).subscribe,
+	packet.Unsubscribe:         (*hostedSession).unsubscribe,
 }
 
 func (h *hostedSession) handles(action uint8) bool {
@@ -77,33 +74,53 @@ func (h *hostedSession) handles(action uint8) bool {
 }
 
 func (h *hostedSession) run(action uint8, callbackID uint32, tdu *data.ParsedTdu) {
-	entry := hostedHandlers[action]
-	fn := entry.fn
-	if action == packet.InvokeFunction {
-		// A call captures the lease session it arrived on, here on the goroutine that reads: its
-		// ids mean nothing in another (docs/tensor-arguments.md, "Failure, timeout and connection
-		// loss").
-		session := h.conn.leases.sessionToken()
-		fn = func(h *hostedSession, callbackID uint32, tdu *data.ParsedTdu) error {
-			return h.invoke(callbackID, tdu, session)
-		}
+	if action == packet.InvokeFunction || action == packet.StaticCall {
+		h.serveCall(action, callbackID, tdu)
+		return
 	}
-	exec := func() {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("esiur: request %d panicked: %v", action, r)
+			_ = h.conn.SendError(core.Exception, callbackID, core.RuntimeException, fmt.Sprint(r))
+		}
+	}()
+	if err := hostedHandlers[action](h, callbackID, tdu); err != nil {
+		h.answerError(callbackID, err)
+	}
+}
+
+// serveCall serves a call on a goroutine of its own, under its deadline (docs/call-deadline.md,
+// "Node"), whose clock starts here, as the request is read off the connection. The call is
+// answered once, by its deadline or by this goroutine.
+func (h *hostedSession) serveCall(action uint8, callbackID uint32, tdu *data.ParsedTdu) {
+	// A call captures the lease session it arrived on, here on the goroutine that reads: its ids
+	// mean nothing in another (docs/tensor-arguments.md, "Failure, timeout and connection loss").
+	session := h.conn.leases.sessionToken()
+	deadline := newServedDeadline(func(milliseconds uint32) {
+		if h.conn.leases.isSession(session) {
+			_ = h.conn.SendError(core.Management, callbackID, core.DeadlineExceeded, data.LeaseErrors.DeadlineExceeded(milliseconds))
+		}
+	})
+	go func() {
+		defer deadline.end()
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("esiur: request %d panicked: %v", action, r)
-				_ = h.conn.SendError(core.Exception, callbackID, core.RuntimeException, fmt.Sprint(r))
+				if deadline.settle() {
+					_ = h.conn.SendError(core.Exception, callbackID, core.RuntimeException, fmt.Sprint(r))
+				}
 			}
 		}()
-		if err := fn(h, callbackID, tdu); err != nil {
+		var err error
+		if action == packet.StaticCall {
+			err = h.staticCall(tdu, deadline)
+		} else {
+			err = h.invoke(callbackID, tdu, session, deadline)
+		}
+		if err != nil && deadline.settle() {
 			h.answerError(callbackID, err)
 		}
-	}
-	if entry.async {
-		go exec()
-	} else {
-		exec()
-	}
+	}()
 }
 
 // answerError turns whatever went wrong into the error reply it deserves.
@@ -496,13 +513,14 @@ func (h *hostedSession) typeDefByResourceID(callbackID uint32, tdu *data.ParsedT
 // ---- calls and writes ---------------------------------------------------------------------
 
 // callValue reads the value of a call request (docs/tensor-arguments.md, "Call requests"): its
-// target, its arguments in either form, with a *data.LeaseRef where a head is, and its Leases.
-func (h *hostedSession) callValue(action uint8, tdu *data.ParsedTdu) (*data.CallRequestRead, error) {
+// target, its arguments in either form, with a *data.LeaseRef where a head is, its Leases, and its
+// Deadline, which starts here.
+func (h *hostedSession) callValue(action uint8, tdu *data.ParsedTdu, deadline *servedDeadline) (*data.CallRequestRead, error) {
 	targets, _ := packet.CallTargetCount(action)
 	if tdu == nil {
 		return nil, refuse(core.ParseError, "%s", data.LeaseErrors.CallItems(0, targets+2))
 	}
-	return h.conn.Parser().ParseCallValue(tdu.Data, tdu.TduOffset, targets, h.conn.peerLeaseParity())
+	return h.conn.Parser().ParseCallRequest(tdu.Data, tdu.TduOffset, targets, h.conn.peerLeaseParity(), deadline.start)
 }
 
 func (h *hostedSession) arguments(ctx context.Context, list []any) ([]any, error) {
@@ -519,11 +537,17 @@ func (h *hostedSession) arguments(ctx context.Context, list []any) ([]any, error
 
 // invoke runs a function of a resource for the peer (docs/tensor-arguments.md, "Node"): the target
 // and the managers first, then the arguments are bound (leased ones checked, admitted and loaded),
-// the function runs and its result is answered under the head rule.
-func (h *hostedSession) invoke(callbackID uint32, tdu *data.ParsedTdu, session *leaseSession) error {
-	read, err := h.callValue(packet.InvokeFunction, tdu)
+// the function runs and its result is answered under the head rule. A call whose deadline passes is
+// answered by that, at each step before the function runs and once it returns. The ctx of a call
+// with a deadline ends at it, with context.DeadlineExceeded, or when the function has returned;
+// that of any other call never does.
+func (h *hostedSession) invoke(callbackID uint32, tdu *data.ParsedTdu, session *leaseSession, deadline *servedDeadline) error {
+	read, err := h.callValue(packet.InvokeFunction, tdu, deadline)
 	if err != nil {
 		return err
+	}
+	if deadline.pass() {
+		return nil
 	}
 	r, instance, err := h.resource(read.Target[0])
 	if err != nil {
@@ -541,8 +565,8 @@ func (h *hostedSession) invoke(callbackID uint32, tdu *data.ParsedTdu, session *
 	if err := h.permit(r, security.ActionExecute, member, core.InvokeDenied); err != nil {
 		return err
 	}
-	ctx := withConnection(context.Background(), h.conn)
-	call := h.bindCall(ctx, callbackID, function, read, session)
+	ctx := withConnection(deadline.ctx, h.conn)
+	call := h.bindCall(ctx, callbackID, function, read, session, deadline)
 	if call == nil {
 		return nil // answered, or dropped with its session
 	}
@@ -555,9 +579,13 @@ func (h *hostedSession) invoke(callbackID uint32, tdu *data.ParsedTdu, session *
 		call.end()
 		return err
 	}
+	// Immediately before the function runs.
+	if deadline.pass() {
+		return nil
+	}
 	result, err := function.Call(ctx, r, args)
 	if err != nil {
-		if !h.conn.leases.isSession(session) {
+		if !h.conn.leases.isSession(session) || !deadline.settle() {
 			return nil
 		}
 		var e *core.Error
@@ -573,8 +601,8 @@ func (h *hostedSession) invoke(callbackID uint32, tdu *data.ParsedTdu, session *
 	return nil
 }
 
-func (h *hostedSession) staticCall(callbackID uint32, tdu *data.ParsedTdu) error {
-	read, err := h.callValue(packet.StaticCall, tdu)
+func (h *hostedSession) staticCall(tdu *data.ParsedTdu, deadline *servedDeadline) error {
+	read, err := h.callValue(packet.StaticCall, tdu, deadline)
 	if err != nil {
 		return err
 	}

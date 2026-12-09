@@ -557,6 +557,123 @@ func TestEsiurDotnetClientLeasesArgumentsAndResultsWithAGoNode(t *testing.T) {
 	}
 }
 
+// Call deadlines with esiur-dotnet (docs/call-deadline.md), both ways. As a node the program hosts
+// sys/deadline (interop/DeadlineProbe.cs); as a client in the "deadline" mode it runs
+// interop/DeadlineClient.cs, which skips its stream (Ticks) against a node without one, as a Go
+// node is.
+
+func TestGoClientKeepsDeadlinesWithAnEsiurDotnetNode(t *testing.T) {
+	endpoint := startDotnetNode(t)
+	c, err := Connect(within(t, 60*time.Second), endpoint, Config{})
+	must(t, err)
+	defer c.Close()
+	probe, err := c.Get(timeout(t), "sys/deadline")
+	must(t, err)
+	number := func(ctx context.Context, name string, args ...any) int64 {
+		t.Helper()
+		v, err := probe.Invoke(ctx, memberOf(t, probe, name), args...)
+		must(t, err)
+		n, ok := data.ToInt64(v)
+		if !ok {
+			t.Fatalf("%s answered %v", name, v)
+		}
+		return n
+	}
+	// The counters never go back to 0.
+	started, cancelled := number(untimed(t), "Started"), number(untimed(t), "Cancelled")
+	counts := func(ran, stopped int64) {
+		t.Helper()
+		eventually(t, func() bool {
+			return number(untimed(t), "Started") == started+ran && number(untimed(t), "Cancelled") == cancelled+stopped
+		})
+	}
+
+	// In time, with a deadline and without.
+	if got := number(within(t, 20*time.Second), "Slow", int32(50)); got != 50 {
+		t.Fatalf("a call in time answered %d", got)
+	}
+	if left := number(within(t, time.Minute), "TimeLeft"); left < 1 || left > 60_000 {
+		t.Fatalf("the node had %d ms left of a minute", left)
+	}
+	if left := number(untimed(t), "TimeLeft"); left != -1 {
+		t.Fatalf("the node had %d ms left of no deadline", left)
+	}
+	counts(1, 0)
+
+	// Past it: the caller gives up, and the node's function is told.
+	at := time.Now()
+	if _, err := probe.Invoke(within(t, 600*time.Millisecond), memberOf(t, probe, "Slow"), int32(30_000)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a call past its deadline failed with %v", err)
+	}
+	if took := time.Since(at); took < 595*time.Millisecond || took > 10*time.Second {
+		t.Fatalf("the call failed after %v", took)
+	}
+	counts(2, 1)
+
+	// The node's own answers, to a caller without a clock.
+	slow, err := probe.TypeDef().FindFunction(memberOf(t, probe, "Slow"))
+	must(t, err)
+	raw := func(deadline uint32) error {
+		value, _, err := c.Composer().ComposeCallRequestWithin([]any{probe.InstanceID(), uint16(slow.Index)}, []any{int32(30_000)}, 0, &deadline)
+		must(t, err)
+		_, err = rawCall(untimed(t), c, packet.InvokeFunction, value)
+		return err
+	}
+	expectError(t, raw(0), core.Management, core.DeadlineExceeded, "The deadline of 0 ms passed.")
+	expectError(t, raw(250), core.Management, core.DeadlineExceeded, "The deadline of 250 ms passed.")
+	counts(3, 2)
+}
+
+// DotnetDeadline is what interop/DeadlineClient.cs calls at sys/deadline, but for its stream.
+type DotnetDeadline struct {
+	resource.Base
+	started, cancelled atomic.Int32
+}
+
+func (d *DotnetDeadline) Slow(ctx context.Context, milliseconds int32) int32 {
+	d.started.Add(1)
+	select {
+	case <-time.After(time.Duration(milliseconds) * time.Millisecond):
+	case <-ctx.Done():
+		d.cancelled.Add(1)
+	}
+	return milliseconds
+}
+
+func (d *DotnetDeadline) TimeLeft(ctx context.Context) int32 {
+	at, ok := ctx.Deadline()
+	if !ok {
+		return -1
+	}
+	return int32((time.Until(at) + time.Millisecond - 1) / time.Millisecond)
+}
+
+func (d *DotnetDeadline) Started() int32   { return d.started.Load() }
+func (d *DotnetDeadline) Cancelled() int32 { return d.cancelled.Load() }
+
+func TestEsiurDotnetClientKeepsDeadlinesWithAGoNode(t *testing.T) {
+	dll := dotnetInterop(t)
+	node := host(t, ServerConfig{})
+	probe := &DotnetDeadline{}
+	must(t, node.warehouse.Put(context.Background(), "sys/deadline", probe))
+
+	cmd := exec.CommandContext(within(t, 60*time.Second), "dotnet", dll)
+	cmd.Env = append(os.Environ(), "ESIUR_INTEROP_CLIENT_ENDPOINT="+node.ws, "ESIUR_INTEROP_CLIENT_MODE=deadline")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the esiur-dotnet client failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	for _, part := range []string{"EXCEEDED-OK", "INTIME-OK", "OK"} {
+		if !strings.Contains(stdout.String(), "ESIUR-DOTNET-DEADLINE-"+part) {
+			t.Fatalf("the esiur-dotnet client did not print ESIUR-DOTNET-DEADLINE-%s:\n%s", part, stdout.String())
+		}
+	}
+	if probe.Started() != 2 || probe.Cancelled() != 1 {
+		t.Fatalf("%d calls ran and %d were cancelled", probe.Started(), probe.Cancelled())
+	}
+}
+
 // FP8 tensors and the well-known QuantizedTensor record with esiur-dotnet
 // (docs/tensor-quantized.md, "Live exchange"), both ways. As a node the program hosts
 // sys/quantized (interop/QuantizedProbe.cs): Small (Tensor<Float8E4M3>), Wide
