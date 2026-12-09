@@ -224,7 +224,8 @@ Implement `security.PasswordStore` to back accounts with your own storage, or
 | `resource` | hosted resources, `Property`/`Event`, `Instance`, `Warehouse`, stores, `TypeDef` |
 | `ep` | `Connection`, `RemoteResource`, `Server`, sockets |
 
-`examples/server` and `examples/client` are a runnable pair.
+`examples/server` and `examples/client` are a runnable pair, and so are the two in `examples/infer`,
+a function that takes several tensors.
 
 ## Tests
 
