@@ -188,6 +188,13 @@ func (r *RemoteResource) invoke(ctx context.Context, name string, leased bool, a
 			return nil, err
 		}
 	}
+	// A QuantizedTensor argument that breaks the rules of its own is refused before anything is
+	// sent (docs/tensor-quantized.md, "Validation").
+	for _, arg := range args {
+		if err := data.ValidateQuantized(arg); err != nil {
+			return nil, err
+		}
+	}
 	options := CallOptions{Leased: leased, ReturnType: f.ReturnType, FunctionName: f.Name}
 	if resource.IsStatic(f) {
 		typeID := r.typeID
@@ -209,6 +216,9 @@ func (r *RemoteResource) Set(ctx context.Context, name string, value any) error 
 		return core.ManagementError(core.ReadOnlyProperty, "'%s' is read-only.", p.Name)
 	}
 	if err := data.CheckTensor("Property `"+p.Name+"`", p.ValueType, value); err != nil {
+		return err
+	}
+	if err := data.ValidateQuantized(value); err != nil {
 		return err
 	}
 	if err := r.conn.SetProperty(ctx, r.instanceID, p.Index, value); err != nil {
@@ -835,6 +845,11 @@ func (c *Connection) readSnapshot(ctx context.Context, r *RemoteResource, raw []
 		}
 		age, _ := asInt(parts[0])
 		date, _ := parts[1].(time.Time)
+		// A QuantizedTensor that breaks the rules of its own fails the attach of the resource
+		// (docs/tensor-quantized.md, "Validation").
+		if err := data.ValidateQuantized(parts[2]); err != nil {
+			return nil, quantizedRefusal(err)
+		}
 		value, err := c.resolveValue(ctx, parts[2])
 		if err != nil {
 			return nil, err
@@ -897,7 +912,12 @@ func (c *Connection) typeDefOf(ctx context.Context, instanceID uint32, typeID ui
 }
 
 // FetchTypeDef is a type's definition by the id the peer knows it by.
+// A well-known definition (docs/tensor-quantized.md) is never asked of a peer: an id in the
+// reserved range fails at once and nothing is sent.
 func (c *Connection) FetchTypeDef(ctx context.Context, typeID uint64) (*resource.TypeDef, error) {
+	if data.IsWellKnownTypeDefID(typeID) {
+		return nil, malformed("%s", data.WellKnownNotFetchedError(typeID))
+	}
 	c.mu.Lock()
 	known := c.typedefs[typeID]
 	c.mu.Unlock()
@@ -932,6 +952,10 @@ func (c *Connection) rememberTypeDef(info any, requested uint64) (*resource.Type
 	ti, ok := info.(*data.TypeDefInfo)
 	if !ok {
 		return nil, malformed("The peer did not return a TypeDef.")
+	}
+	// A definition for an id in the reserved range is never taken from a peer, nor cached.
+	if data.IsWellKnownTypeDefID(ti.ID) {
+		return nil, malformed("%s", data.WellKnownNotFetchedError(ti.ID))
 	}
 	td := resource.NewTypeDef(ti)
 	c.mu.Lock()
@@ -1231,6 +1255,15 @@ func (c *Connection) applyNotification(action uint8, value any) {
 		return
 	}
 	date, _ := values[3].(time.Time)
+	// A QuantizedTensor that breaks the rules of its own is dropped: the property keeps its value,
+	// an event is lost, and nothing is asked again, since the node would send the same record
+	// (docs/tensor-quantized.md, "Validation"). A region is a tensor and is not checked.
+	if action != packet.PropertyRegionModified {
+		if err := data.ValidateQuantized(values[5]); err != nil {
+			log.Printf("esiur: dropping notification 0x%02X of resource %d, member %d: %v", action, r.instanceID, index, err)
+			return
+		}
+	}
 	if action == packet.PropertyModified {
 		r.updateProperty(int(index), values[5], cursor, date)
 	} else if action == packet.PropertyRegionModified {

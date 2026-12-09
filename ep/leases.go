@@ -1821,6 +1821,10 @@ func newTensorLease(record *heldRecord) AnyTensorLease {
 		return &TensorLease[data.Float16]{record}
 	case data.TruBFloat16:
 		return &TensorLease[data.BFloat16]{record}
+	case data.TruFloat8E4M3:
+		return &TensorLease[data.Float8E4M3]{record}
+	case data.TruFloat8E5M2:
+		return &TensorLease[data.Float8E5M2]{record}
 	case data.TruUInt32:
 		return &TensorLease[uint32]{record}
 	case data.TruInt32:

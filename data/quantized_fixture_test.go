@@ -1,0 +1,716 @@
+package data
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"math"
+	"os"
+	"reflect"
+	"strconv"
+	"testing"
+)
+
+// The quantized sections of the shared tensor vectors (testdata/tensor-v1.json,
+// docs/tensor-quantized.md, "Conformance"): the FP8 narrowing table, the well-known definition
+// of Esiur.QuantizedTensor with its fixed TypeDefInfo and references, records that compose to
+// their bytes, read back and dequantize, and records the rules of "Validation" refuse.
+
+type quantizedTensorJSON struct {
+	Dtype string `json:"dtype"`
+	Shape []int  `json:"shape"`
+	Data  string `json:"data"`
+}
+
+type quantizedFieldsJSON struct {
+	Axis      *uint8               `json:"Axis"`
+	BlockSize uint32               `json:"BlockSize"`
+	Packing   uint8                `json:"Packing"`
+	Scale     *quantizedTensorJSON `json:"Scale"`
+	Values    *quantizedTensorJSON `json:"Values"`
+	Width     uint32               `json:"Width"`
+	ZeroPoint *quantizedTensorJSON `json:"ZeroPoint"`
+}
+
+type quantizedOutcome struct {
+	ErrorType string `json:"errorType"`
+	Code      int    `json:"code"`
+	Local     bool   `json:"local"`
+}
+
+type quantizedFixture struct {
+	JSONNested []struct {
+		Name    string `json:"name"`
+		Element string `json:"element"`
+		JSON    string `json:"json"`
+		Shape   []int  `json:"shape"`
+		DataHex string `json:"dataHex"`
+	} `json:"jsonNested"`
+	Float8Narrowing []struct {
+		Name         string    `json:"name"`
+		Kind         string    `json:"kind"`
+		Element      string    `json:"element"`
+		Input        string    `json:"input"`
+		Bits         string    `json:"bits"`
+		SaturateBits string    `json:"saturateBits"`
+		SignVisible  bool      `json:"signVisible"`
+		Declared     string    `json:"declared"`
+		List         []float64 `json:"list"`
+		DataHex      string    `json:"dataHex"`
+	} `json:"float8Narrowing"`
+	WellKnown []struct {
+		Name      string `json:"name"`
+		Kind      string `json:"kind"`
+		TypeDefID string `json:"typeDefId"`
+		TypeName  string `json:"typeName"`
+		Fields    []struct {
+			Name string `json:"name"`
+			Type string `json:"type"`
+		} `json:"fields"`
+		Canonical string `json:"canonical"`
+		Answer    string `json:"answer"`
+		Signature string `json:"signature"`
+		Hex       string `json:"hex"`
+		Nullable  bool   `json:"nullable"`
+		Message   string `json:"message"`
+	} `json:"wellKnown"`
+	Quantized []struct {
+		Name        string              `json:"name"`
+		Hex         string              `json:"hex"`
+		Fields      quantizedFieldsJSON `json:"fields"`
+		Dequantized *struct {
+			Shape []int  `json:"shape"`
+			Data  string `json:"data"`
+		} `json:"dequantized"`
+		Refusal *string `json:"refusal"`
+	} `json:"quantized"`
+	QuantizedAccepts []struct {
+		Name     string `json:"name"`
+		Declared string `json:"declared"`
+		Value    string `json:"value"`
+	} `json:"quantizedAccepts"`
+	QuantizedRejects []struct {
+		Name     string              `json:"name"`
+		Kind     string              `json:"kind"`
+		Hex      string              `json:"hex"`
+		Fields   quantizedFieldsJSON `json:"fields"`
+		Message  *string             `json:"message"`
+		Outcomes *struct {
+			Send            string           `json:"send"`
+			Argument        quantizedOutcome `json:"argument"`
+			WrittenProperty quantizedOutcome `json:"writtenProperty"`
+			ReturnValue     quantizedOutcome `json:"returnValue"`
+			Reply           quantizedOutcome `json:"reply"`
+			AttachReply     string           `json:"attachReply"`
+			Notification    string           `json:"notification"`
+		} `json:"outcomes"`
+	} `json:"quantizedRejects"`
+}
+
+func loadQuantizedFixture(t *testing.T) *quantizedFixture {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/tensor-v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f quantizedFixture
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	return &f
+}
+
+// float64OfHex is the binary64 whose bits are 16 hex digits, big-endian: never a platform NaN.
+func float64OfHex(t *testing.T, s string) float64 {
+	t.Helper()
+	return math.Float64frombits(binary.BigEndian.Uint64(unhex(t, s)))
+}
+
+func narrowTo(element string, f float64, saturate bool) (byte, func(byte) float32) {
+	if element == "Float8E4M3" {
+		return byte(Float8E4M3FromFloat64(f, saturate)), func(b byte) float32 { return Float8E4M3(b).Float32() }
+	}
+	return byte(Float8E5M2FromFloat64(f, saturate)), func(b byte) float32 { return Float8E5M2(b).Float32() }
+}
+
+// Go sees the sign of a NaN, so it checks the entries marked signVisible too. Casting rule 2 (a
+// list of numbers for a declared FP8 tensor) is .NET's and TypeScript's alone: Go refuses a list
+// for a declared tensor (docs/tensor-quantized.md, "Narrowing").
+func TestFloat8NarrowingOfTheFixture(t *testing.T) {
+	f := loadQuantizedFixture(t)
+	signVisible, casts := 0, 0
+	for _, e := range f.Float8Narrowing {
+		if e.Kind == "cast" {
+			casts++
+			continue
+		}
+		if e.Kind != "narrow" {
+			t.Fatalf("%s is of kind %q", e.Name, e.Kind)
+		}
+		if e.SignVisible {
+			signVisible++
+		}
+		t.Run(e.Name, func(t *testing.T) {
+			input := float64OfHex(t, e.Input)
+			want := map[bool]byte{false: unhex(t, e.Bits)[0], true: unhex(t, e.SaturateBits)[0]}
+			for _, saturate := range []bool{false, true} {
+				got, widen := narrowTo(e.Element, input, saturate)
+				if got != want[saturate] {
+					t.Fatalf("%s narrows to %02x with saturate %v, want %02x", e.Input, got, saturate, want[saturate])
+				}
+				// The result widens to a value that narrows to itself.
+				if back := widen(got); !math.IsNaN(float64(back)) {
+					if again, _ := narrowTo(e.Element, float64(back), false); again != got {
+						t.Fatalf("%02x widens to %v, which narrows to %02x", got, back, again)
+					}
+				}
+			}
+			// The float32 shorthands narrow by the default rule.
+			if single := float32(input); float64(single) == input || math.IsNaN(input) {
+				var got byte
+				if e.Element == "Float8E4M3" {
+					got = byte(Float8E4M3From(single))
+				} else {
+					got = byte(Float8E5M2From(single))
+				}
+				if got != want[false] {
+					t.Fatalf("the float32 %v narrows to %02x, want %02x", single, got, want[false])
+				}
+			}
+		})
+	}
+	if signVisible == 0 || casts != 1 {
+		t.Fatalf("%d entries with a visible NaN sign, %d casts", signVisible, casts)
+	}
+}
+
+// Go has no JSON form of a tensor, but a nested array of numbers is what the FP8 helpers narrow:
+// each number is read as a float64 and narrowed once, by the default rule.
+func TestFloat8NarrowsTheNumbersOfTheFixture(t *testing.T) {
+	seen := map[string]int{}
+	for _, e := range loadQuantizedFixture(t).JSONNested {
+		if e.Element != "Float8E4M3" && e.Element != "Float8E5M2" {
+			continue
+		}
+		seen[e.Element]++
+		t.Run(e.Name, func(t *testing.T) {
+			var nested any
+			if err := json.Unmarshal([]byte(e.JSON), &nested); err != nil {
+				t.Fatal(err)
+			}
+			numbers := numbersOf(nested)
+			var tensor AnyTensor
+			var err error
+			if e.Element == "Float8E4M3" {
+				elements := make([]Float8E4M3, len(numbers))
+				for i, n := range numbers {
+					elements[i] = Float8E4M3FromFloat64(n, false)
+				}
+				tensor, err = NewTensor(e.Shape, elements)
+			} else {
+				elements := make([]Float8E5M2, len(numbers))
+				for i, n := range numbers {
+					elements[i] = Float8E5M2FromFloat64(n, false)
+				}
+				tensor, err = NewTensor(e.Shape, elements)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := tensor.Bytes(); !bytes.Equal(got, unhex(t, e.DataHex)) {
+				t.Fatalf("%s narrows to %x, want %s", e.JSON, got, e.DataHex)
+			}
+		})
+	}
+	if seen["Float8E4M3"] == 0 || seen["Float8E5M2"] == 0 {
+		t.Fatal("the fixture has no FP8 numbers")
+	}
+}
+
+func TestFloat8WidensEveryPatternExactly(t *testing.T) {
+	for bits := 0; bits < 256; bits++ {
+		e4m3, e5m2 := Float8E4M3(bits), Float8E5M2(bits)
+		// E5M2 is the upper byte of a binary16.
+		if got, want := math.Float32bits(e5m2.Float32()), math.Float32bits(Float16(bits<<8).Float32()); got != want {
+			t.Fatalf("E5M2 %02x widens to %08x, want %08x", bits, got, want)
+		}
+		value := e4m3.Float32()
+		if bits&0x7F == 0x7F {
+			if !math.IsNaN(float64(value)) || math.Float32bits(value)>>31 != uint32(bits>>7) {
+				t.Fatalf("E4M3 %02x widens to %v", bits, value)
+			}
+			continue
+		}
+		if back := Float8E4M3From(value); back != e4m3 {
+			t.Fatalf("E4M3 %02x widens to %v, which narrows to %02x", bits, value, byte(back))
+		}
+		if v := float64(e5m2.Float32()); !math.IsNaN(v) && Float8E5M2FromFloat64(v, false) != e5m2 {
+			t.Fatalf("E5M2 %02x does not narrow back", bits)
+		}
+	}
+	// The table of docs/tensor-quantized.md, "Element types".
+	for value, want := range map[float32][2]byte{1: {0x38, 0x3C}, 0.5: {0x30, 0x38}, -2: {0xC0, 0xC0},
+		448: {0x7E, 0x5F}, 57344: {0x7F, 0x7B}, 0x1p-6: {0x08, 0x24}, 0x1p-14: {0x00, 0x04}, 0x1p-9: {0x01, 0x18}, 0x1p-16: {0x00, 0x01}} {
+
+		if got := [2]byte{byte(Float8E4M3From(value)), byte(Float8E5M2From(value))}; got != want {
+			t.Errorf("%v narrows to %x, want %x", value, got, want)
+		}
+	}
+	negativeZero := float32(math.Copysign(0, -1))
+	if Float8E4M3From(negativeZero) != 0x80 || Float8E5M2From(negativeZero) != 0x80 {
+		t.Fatal("-0 keeps its sign")
+	}
+}
+
+func TestFloat8TensorsTravelAsTheirBits(t *testing.T) {
+	// Tensor<Float8E4M3>[4] holding 1, -2, 448 and NaN, and Tensor<Float8E5M2>[5] holding 1, -2,
+	// 57344, +Infinity and NaN (docs/tensor-quantized.md, "Element types").
+	e4m3 := MustTensor([]int{4}, []Float8E4M3{0x38, 0xC0, 0x7E, 0x7F})
+	e5m2 := MustTensor([]int{5}, []Float8E5M2{0x3C, 0xC0, 0x7B, 0x7C, 0x7E})
+	for tensor, want := range map[AnyTensor]string{
+		e4m3: "880b491a01040000003" + "8c07e7f",
+		e5m2: "880c491b01050000003cc07b7c7e",
+	} {
+		wire := MustCompose(tensor)
+		if hex.EncodeToString(wire) != want {
+			t.Fatalf("%s composes to %x, want %s", tensor, wire, want)
+		}
+		back, err := Parse(wire)
+		if err != nil || reflect.TypeOf(back) != reflect.TypeOf(tensor) || !TensorsEqual(back.(AnyTensor), tensor) {
+			t.Fatalf("%s reads back as %#v (%v)", tensor, back, err)
+		}
+	}
+	// Never UInt8, never the other FP8 type.
+	if _, ok := TensorData[uint8](mustParse(t, MustCompose(e4m3))); ok {
+		t.Fatal("Float8E4M3 elements were read as uint8")
+	}
+	region := MustTensor([]int{1}, []uint8{0x38})
+	if err := e4m3.AssignRegion(TensorRegion{Offset: []int{0}, Value: region}); err == nil {
+		t.Fatal("a region of UInt8 was assigned into Float8E4M3 elements")
+	}
+	if T.Tensor(T.F8E4M3, Free).Accepts(T.Tensor(T.F8E5M2, 2)) || T.Tensor(T.F8E4M3, Free).Accepts(T.Tensor(T.U8, 2)) {
+		t.Fatal("a declaration of Float8E4M3 accepts Float8E4M3 elements alone")
+	}
+	if got := hex.EncodeToString(T.Tensor(T.F8E4M3, Free, 4096).Compose()); got != "491a02ffffffff00100000" {
+		t.Fatalf("Tensor<Float8E4M3>[*, 4096] is %s", got)
+	}
+	if got := TruOf(reflect.TypeOf(e5m2), nil).String(); got != "Tensor<Float8E5M2>" {
+		t.Fatalf("a *Tensor[Float8E5M2] is declared %s", got)
+	}
+	if element, ok := TensorElementOf(reflect.TypeOf(e4m3)); !ok || element != TruFloat8E4M3 {
+		t.Fatalf("the element of a *Tensor[Float8E4M3] is %v", element)
+	}
+	if d, err := ParseTensorType("Float8E4M3[*,768]"); err != nil || d.String() != "Tensor<Float8E4M3>[*,768]" {
+		t.Fatalf("Float8E4M3[*,768] reads as %v (%v)", d, err)
+	}
+	if zero, err := NewZeroTensor(TruFloat8E5M2, []int{2}); err != nil || reflect.TypeOf(zero) != reflect.TypeOf(e5m2) {
+		t.Fatalf("a zero Float8E5M2 tensor is %T (%v)", zero, err)
+	}
+}
+
+func mustParse(t *testing.T, wire []byte) any {
+	t.Helper()
+	v, err := Parse(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestTensorOnlyElementTypes(t *testing.T) {
+	for _, id := range []TruIdentifier{TruFloat16, TruBFloat16, TruFloat8E4M3, TruFloat8E5M2} {
+		if !id.IsTensorOnly() || TensorElementSize(id) == 0 {
+			t.Fatalf("%s is a tensor-only element type", id)
+		}
+		element := TruPrimitive{Kind: id}
+		descriptors := map[string][]byte{
+			"alone":         {byte(id)},
+			"nullable":      T.Nullable(element).Compose(),
+			"a list":        T.List(element).Compose(),
+			"a map's value": T.Map(T.I32, element).Compose(),
+			"a tuple":       T.Tuple(T.I32, element).Compose(),
+		}
+		for name, raw := range descriptors {
+			_, _, err := ParseTru(raw, 0, len(raw), DefaultMaximumTypeMetadataDepth)
+			if !errors.Is(err, ErrParse) || err.Error() != id.String()+" is valid only as the element type of a tensor." {
+				t.Errorf("%s in %s: %v", id, name, err)
+			}
+		}
+	}
+	for _, id := range []TruIdentifier{TruUInt8, TruFloat32, TruTensor} {
+		if id.IsTensorOnly() {
+			t.Fatalf("%s is not tensor-only", id)
+		}
+	}
+	if TensorElementSize(TruFloat8E4M3) != 1 || TruFloat8E4M3.String() != "Float8E4M3" || TruFloat8E5M2.String() != "Float8E5M2" {
+		t.Fatal("an FP8 element is one byte")
+	}
+}
+
+// ---- the well-known definition -------------------------------------------------------------
+
+func TestWellKnownDefinitionsOfTheFixture(t *testing.T) {
+	builtIn, ok := WellKnownByID(QuantizedTensorTypeDefID)
+	if !ok {
+		t.Fatal("Esiur.QuantizedTensor is not built in")
+	}
+	for _, e := range loadQuantizedFixture(t).WellKnown {
+		t.Run(e.Name, func(t *testing.T) {
+			switch e.Kind {
+			case "definition":
+				id, err := strconv.ParseUint(e.TypeDefID, 10, 64)
+				if err != nil || id != QuantizedTensorTypeDefID {
+					t.Fatalf("id %s", e.TypeDefID)
+				}
+				def := builtIn.Definition
+				if def.ID != id || def.Name != e.TypeName || def.Kind != KindRecord || len(def.Properties) != len(e.Fields) {
+					t.Fatalf("the definition is %#v", def)
+				}
+				for i, field := range e.Fields {
+					if def.Properties[i].Name != field.Name || hex.EncodeToString(def.Properties[i].ValueType.Compose()) != field.Type {
+						t.Fatalf("field %d is %s %s, want %s %s", i, def.Properties[i].Name, def.Properties[i].ValueType, field.Name, field.Type)
+					}
+				}
+				if hex.EncodeToString(builtIn.Canonical) != e.Canonical || hex.EncodeToString(builtIn.Answer) != e.Answer {
+					t.Fatal("the fixed TypeDefInfo is not the fixture's")
+				}
+				if strconv.FormatUint(builtIn.Signature, 10) != e.Signature || strconv.FormatUint(SignatureOf(builtIn.Canonical), 10) != e.Signature {
+					t.Fatalf("signature %d, of the canonical form %d, want %s", builtIn.Signature, SignatureOf(builtIn.Canonical), e.Signature)
+				}
+				// The answer decodes to the definition, under its id and with its signature; the
+				// canonical form has neither.
+				answer, ok := mustParse(t, builtIn.Answer).(*TypeDefInfo)
+				if !ok || answer.ID != id || answer.Name != e.TypeName || answer.Kind != KindRecord ||
+					answer.Signature == nil || strconv.FormatUint(*answer.Signature, 10) != e.Signature || len(answer.Properties) != 7 {
+					t.Fatalf("the answer reads as %#v", answer)
+				}
+				for i, property := range answer.Properties {
+					if property.Name != e.Fields[i].Name || hex.EncodeToString(property.ValueType.Compose()) != e.Fields[i].Type {
+						t.Fatalf("the answer's property %d is %s %v", i, property.Name, property.ValueType)
+					}
+				}
+				canonical, ok := mustParse(t, builtIn.Canonical).(*TypeDefInfo)
+				if !ok || canonical.ID != 0 || canonical.Signature != nil || canonical.Name != e.TypeName {
+					t.Fatalf("the canonical form reads as %#v", canonical)
+				}
+			case "reference":
+				declared := T.QuantizedTensor.WithNullable(e.Nullable)
+				if got := hex.EncodeToString(declared.Compose()); got != e.Hex {
+					t.Fatalf("composes to %s, want %s", got, e.Hex)
+				}
+				raw := unhex(t, e.Hex)
+				read, used, err := ParseTru(raw, 0, len(raw), DefaultMaximumTypeMetadataDepth)
+				reference, ok := read.(TruTypeDef)
+				if err != nil || used != 9 || !ok || reference.Remote || strconv.FormatUint(reference.TypeID, 10) != e.TypeDefID ||
+					reference.Nullable() != e.Nullable || !reference.Match(T.QuantizedTensor) {
+					t.Fatalf("reads as %v (%d bytes, %v)", read, used, err)
+				}
+			case "signatureReference":
+				// Without a registry: the name comes from the built-in table.
+				var registry *TypeRegistry
+				got, err := T.QuantizedTensor.appendTo(nil, registry.NameOf)
+				if err != nil || hex.EncodeToString(got) != e.Hex {
+					t.Fatalf("hashes to %x, want %s (%v)", got, e.Hex, err)
+				}
+				name64 := binary.LittleEndian.AppendUint64([]byte{0x46}, Name64(QuantizedTensorName))
+				if hex.EncodeToString(name64) != e.Hex {
+					t.Fatal("the reference is not 46 and name64(Esiur.QuantizedTensor)")
+				}
+			case "reject":
+				raw := unhex(t, e.Hex)
+				if _, _, err := ParseTru(raw, 0, len(raw), DefaultMaximumTypeMetadataDepth); !errors.Is(err, ErrParse) || err.Error() != e.Message {
+					t.Fatalf("parsed with %v, want %q", err, e.Message)
+				}
+			default:
+				t.Fatalf("an entry of kind %q", e.Kind)
+			}
+		})
+	}
+}
+
+func TestTheWellKnownRangeIsReserved(t *testing.T) {
+	type mine struct{ A int32 }
+	registry := NewTypeRegistry()
+	for _, id := range []uint64{WellKnownTypeDefFirst, QuantizedTensorTypeDefID, WellKnownTypeDefLast} {
+		want := "TypeDef id " + strconv.FormatUint(id, 10) + " is reserved for well-known definitions."
+		if _, err := registry.RegisterRecord(mine{}, "Mine", id); err == nil || err.Error() != want {
+			t.Fatalf("RegisterRecord with id %d: %v", id, err)
+		}
+		if _, err := registry.Add(&TypeDefinition{ID: id, Kind: KindRecord, Name: "Mine"}); err == nil || err.Error() != want {
+			t.Fatalf("Add with id %d: %v", id, err)
+		}
+		if _, err := registry.RegisterEnum(int32(0), "Level", id); err == nil || err.Error() != want {
+			t.Fatalf("RegisterEnum with id %d: %v", id, err)
+		}
+	}
+	const named = "TypeDef name Esiur.QuantizedTensor is reserved for a well-known definition."
+	if _, err := registry.RegisterRecord(mine{}, QuantizedTensorName, 0); err == nil || err.Error() != named {
+		t.Fatalf("RegisterRecord by name: %v", err)
+	}
+	if _, err := registry.RegisterEnum(int32(0), QuantizedTensorName, 0); err == nil || err.Error() != named {
+		t.Fatalf("RegisterEnum by name: %v", err)
+	}
+	if _, err := registry.RegisterRecord(QuantizedTensor{}, "", 0); err == nil || err.Error() != named {
+		t.Fatalf("RegisterRecord of the Go type: %v", err)
+	}
+	if registry.Len() != 0 {
+		t.Fatal("a refused registration took an id")
+	}
+	// The counter never reaches the range, and an id below it is still the caller's to take.
+	if def, err := registry.RegisterRecord(mine{}, "", WellKnownTypeDefFirst-1); err != nil || def.ID != WellKnownTypeDefFirst-1 {
+		t.Fatalf("an id below the range: %v", err)
+	}
+	// Every registry, a nil one too, has the built-in.
+	var none *TypeRegistry
+	for _, r := range []*TypeRegistry{none, registry} {
+		if def, ok := r.ByID(QuantizedTensorTypeDefID); !ok || def.Name != QuantizedTensorName {
+			t.Fatal("the built-in is not found by id")
+		}
+		if def, ok := r.DefinitionOf(&QuantizedTensor{}); !ok || def.ID != QuantizedTensorTypeDefID {
+			t.Fatal("the built-in is not found by Go type")
+		}
+		if name, err := r.NameOf(QuantizedTensorTypeDefID); err != nil || name != QuantizedTensorName {
+			t.Fatalf("the built-in is named %q (%v)", name, err)
+		}
+	}
+	if _, ok := none.ByID(QuantizedTensorTypeDefID + 1); ok {
+		t.Fatal("a reserved id with no built-in was found")
+	}
+	if got := TruOf(reflect.TypeOf(QuantizedTensor{}), nil); !got.Match(T.QuantizedTensor) || got.Nullable() {
+		t.Fatalf("QuantizedTensor is declared %v", got)
+	}
+	if got := TruOf(reflect.TypeOf(&QuantizedTensor{}), nil); !got.Match(T.QuantizedTensor) || !got.Nullable() {
+		t.Fatalf("*QuantizedTensor is declared %v", got)
+	}
+	if got := GoTypeOf(T.QuantizedTensor, nil); got != reflect.TypeOf(QuantizedTensor{}) {
+		t.Fatalf("T.QuantizedTensor decodes to %v", got)
+	}
+	if got := hex.EncodeToString(T.Nullable(T.QuantizedTensor).Compose()); got != "c601ffffffffffffff" {
+		t.Fatalf("the nullable reference is %s", got)
+	}
+}
+
+// ---- records -------------------------------------------------------------------------------
+
+func (e *quantizedTensorJSON) tensor(t *testing.T) AnyTensor {
+	t.Helper()
+	if e == nil {
+		return nil
+	}
+	tensor, err := TensorFromBytes(elementNamed(t, e.Dtype), e.Shape, unhex(t, e.Data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tensor
+}
+
+// record is the QuantizedTensor the fields of an entry hold.
+func (f quantizedFieldsJSON) record(t *testing.T) *QuantizedTensor {
+	t.Helper()
+	q := &QuantizedTensor{Axis: f.Axis, BlockSize: f.BlockSize, Packing: f.Packing, Width: f.Width,
+		Values: f.Values.tensor(t), ZeroPoint: f.ZeroPoint.tensor(t)}
+	if scale := f.Scale.tensor(t); scale != nil {
+		q.Scale = scale.(*Tensor[float32])
+	}
+	return q
+}
+
+func describeQuantizedTensor(t AnyTensor) any {
+	if t == nil || t.isNil() {
+		return nil
+	}
+	d := t.Type()
+	return map[string]any{"dtype": fixtureDtypeName(d.Element), "shape": append([]int{}, d.Sizes...), "data": hex.EncodeToString(t.Bytes())}
+}
+
+// describeQuantized is a record read back, in the form of the quantized sections.
+func describeQuantized(t *testing.T, value any) any {
+	t.Helper()
+	q, ok := value.(QuantizedTensor)
+	if !ok {
+		t.Fatalf("read as %T, not a QuantizedTensor", value)
+	}
+	var axis any
+	if q.Axis != nil {
+		axis = *q.Axis
+	}
+	var scale AnyTensor
+	if q.Scale != nil {
+		scale = q.Scale
+	}
+	return map[string]any{"Axis": axis, "BlockSize": q.BlockSize, "Packing": q.Packing, "Scale": describeQuantizedTensor(scale),
+		"Values": describeQuantizedTensor(q.Values), "Width": q.Width, "ZeroPoint": describeQuantizedTensor(q.ZeroPoint)}
+}
+
+func sameAsJSON(t *testing.T, got, want any) bool {
+	t.Helper()
+	normal := func(v any) any {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out any
+		_ = json.Unmarshal(b, &out)
+		return out
+	}
+	return reflect.DeepEqual(normal(got), normal(want))
+}
+
+func TestQuantizedRecordsOfTheFixture(t *testing.T) {
+	entries := loadQuantizedFixture(t).Quantized
+	if len(entries) < 15 {
+		t.Fatal("the quantized section lost its entries")
+	}
+	for _, e := range entries {
+		t.Run(e.Name, func(t *testing.T) {
+			record := e.Fields.record(t)
+			// Without a registry: the definition is built in.
+			if got := hex.EncodeToString(MustCompose(record)); got != e.Hex {
+				t.Fatalf("composes to\n%s, want\n%s", got, e.Hex)
+			}
+			if got := hex.EncodeToString(MustCompose(*record)); got != e.Hex {
+				t.Fatalf("by value, composes to %s", got)
+			}
+			read := mustParse(t, unhex(t, e.Hex))
+			if !sameAsJSON(t, describeQuantized(t, read), e.Fields) {
+				t.Fatalf("reads back as %v, want %+v", describeQuantized(t, read), e.Fields)
+			}
+			back := read.(QuantizedTensor)
+			if err := back.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateQuantized(read); err != nil {
+				t.Fatal(err)
+			}
+			real, err := back.Dequantize()
+			if e.Dequantized == nil {
+				if err == nil || e.Refusal == nil || err.Error() != *e.Refusal {
+					t.Fatalf("dequantized with %v, want %v", err, e.Refusal)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(real.Shape, append([]int{}, e.Dequantized.Shape...)) || hex.EncodeToString(real.Bytes()) != e.Dequantized.Data {
+				t.Fatalf("dequantizes to %v %x, want %v %s", real.Shape, real.Bytes(), e.Dequantized.Shape, e.Dequantized.Data)
+			}
+		})
+	}
+}
+
+func TestQuantizedAcceptsOfTheFixture(t *testing.T) {
+	for _, e := range loadQuantizedFixture(t).QuantizedAccepts {
+		t.Run(e.Name, func(t *testing.T) {
+			raw := unhex(t, e.Declared)
+			declared, _, err := ParseTru(raw, 0, len(raw), DefaultMaximumTypeMetadataDepth)
+			if err != nil || !declared.Match(T.QuantizedTensor) {
+				t.Fatalf("declared %v (%v)", declared, err)
+			}
+			value := mustParse(t, unhex(t, e.Value))
+			target := reflect.TypeOf(QuantizedTensor{})
+			if declared.Nullable() {
+				target = reflect.PointerTo(target)
+			}
+			if value == nil {
+				if !declared.Nullable() {
+					t.Fatal("Null for a member that is not nullable")
+				}
+			} else if _, ok := value.(QuantizedTensor); !ok {
+				t.Fatalf("read as %T", value)
+			}
+			// A member of the declared Go type takes the value, as argument binding does.
+			converted, err := Convert(value, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !TruOf(target, nil).Match(declared) || TruOf(target, nil).Nullable() != declared.Nullable() {
+				t.Fatalf("%v is not declared %v", target, declared)
+			}
+			if err := ValidateQuantized(converted.Interface()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestQuantizedRejectsOfTheFixture(t *testing.T) {
+	entries := loadQuantizedFixture(t).QuantizedRejects
+	kinds := map[string]int{}
+	for _, e := range entries {
+		kinds[e.Kind]++
+		t.Run(e.Name, func(t *testing.T) {
+			switch e.Kind {
+			case "record":
+				// The composer and the parser never validate: the record travels and decodes.
+				record := e.Fields.record(t)
+				if got := hex.EncodeToString(MustCompose(record)); got != e.Hex {
+					t.Fatalf("composes to\n%s, want\n%s", got, e.Hex)
+				}
+				read := mustParse(t, unhex(t, e.Hex))
+				if !sameAsJSON(t, describeQuantized(t, read), e.Fields) {
+					t.Fatalf("reads back as %v", describeQuantized(t, read))
+				}
+				back := read.(QuantizedTensor)
+				err := back.Validate()
+				var refusal *QuantizedTensorError
+				var declaration *TensorDeclarationError
+				if err == nil || err.Error() != *e.Message || !errors.As(err, &refusal) || !errors.As(err, &declaration) {
+					t.Fatalf("validates with %v, want %q", err, *e.Message)
+				}
+				if declaration.Message != *e.Message {
+					t.Fatalf("the declaration error says %q", declaration.Message)
+				}
+				for _, value := range []any{back, &back, record} {
+					if err := ValidateQuantized(value); err == nil || err.Error() != *e.Message {
+						t.Fatalf("ValidateQuantized(%T) is %v", value, err)
+					}
+				}
+				// So does every helper, which validates first.
+				if _, err := back.Dequantize(); err == nil || err.Error() != *e.Message {
+					t.Fatalf("dequantizes with %v", err)
+				}
+				// Execution RuntimeException (code 0) wherever the record meets a member.
+				o := e.Outcomes
+				if o == nil || o.Send != "refused" || o.Argument.Code != 0 || o.Argument.ErrorType != "Exception" ||
+					o.WrittenProperty.Code != 0 || o.ReturnValue.Code != 0 || o.Reply.Code != 0 || !o.Reply.Local ||
+					o.AttachReply != "attachFails" || o.Notification != "dropped" {
+					t.Fatalf("outcomes %+v", o)
+				}
+			case "nested":
+				// Inside a list the record is not checked: it composes and decodes.
+				record := e.Fields.record(t)
+				if got := hex.EncodeToString(MustCompose([]any{record})); got != e.Hex {
+					t.Fatalf("composes to %s, want %s", got, e.Hex)
+				}
+				read, ok := mustParse(t, unhex(t, e.Hex)).([]any)
+				if !ok || len(read) != 1 || !sameAsJSON(t, describeQuantized(t, read[0]), e.Fields) {
+					t.Fatalf("reads back as %v", read)
+				}
+				if ValidateQuantized(read) != nil {
+					t.Fatal("a list is not checked")
+				}
+				if back := read[0].(QuantizedTensor); back.Validate() == nil {
+					t.Fatal("the nested record passes the rules")
+				}
+			case "reference":
+				raw := unhex(t, e.Hex)
+				if _, _, err := ParseTru(raw, 0, len(raw), DefaultMaximumTypeMetadataDepth); !errors.Is(err, ErrParse) || err.Error() != *e.Message {
+					t.Fatalf("parsed with %v, want %q", err, *e.Message)
+				}
+				// So does a value that carries it.
+				value := append([]byte{0x88, byte(len(raw))}, raw...)
+				if _, err := Parse(value); !errors.Is(err, ErrParse) || err.Error() != *e.Message {
+					t.Fatalf("a value parsed with %v", err)
+				}
+			default:
+				t.Fatalf("an entry of kind %q", e.Kind)
+			}
+		})
+	}
+	if kinds["record"] < 15 || kinds["nested"] == 0 || kinds["reference"] < 2 {
+		t.Fatalf("the rejects are %v", kinds)
+	}
+}

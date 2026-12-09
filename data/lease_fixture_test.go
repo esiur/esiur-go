@@ -135,7 +135,9 @@ type leaseFixture struct {
 }
 
 type leaseRecordType struct {
-	TypeDefID uint64 `json:"typeDefId"`
+	// TypeDefID is a decimal string in the fixture, so an id of the reserved range
+	// (docs/tensor-quantized.md) survives a JSON reader that reads numbers as float64.
+	TypeDefID uint64 `json:"typeDefId,string"`
 	Name      string `json:"name"`
 	Fields    []struct {
 		Name string `json:"name"`
@@ -173,13 +175,15 @@ func must[T any](v T, err error) T {
 	return v
 }
 
+// elementOf is the element type of a dtype of the fixture, read from the dtype table that
+// dtypeName writes with.
 func elementOf(t *testing.T, dtype string) data.TruIdentifier {
 	t.Helper()
-	d, err := data.ParseTensorType(dtype)
-	if err != nil {
-		t.Fatal(err)
+	element, ok := data.FixtureElementOfDtype(dtype)
+	if !ok {
+		t.Fatalf("%q is not a dtype", dtype)
 	}
-	return d.Element
+	return element
 }
 
 func truOf(t *testing.T, s string) data.Tru {
@@ -242,8 +246,11 @@ func leaseValue(t *testing.T, registry *data.TypeRegistry, raw json.RawMessage) 
 		} `json:"tensor"`
 		Text      *string  `json:"text"`
 		Int32List *[]int32 `json:"int32List"`
+		Null      *bool    `json:"null"`
+		UInt8     *uint8   `json:"uint8"`
+		UInt32    *uint32  `json:"uint32"`
 		Record    *struct {
-			TypeDefID uint64            `json:"typeDefId"`
+			TypeDefID uint64            `json:"typeDefId,string"`
 			Fields    []json.RawMessage `json:"fields"`
 		} `json:"record"`
 		Tuple *struct {
@@ -264,7 +271,15 @@ func leaseValue(t *testing.T, registry *data.TypeRegistry, raw json.RawMessage) 
 		return *v.Text
 	case v.Int32List != nil:
 		return *v.Int32List
+	case v.Null != nil:
+		return nil
+	case v.UInt8 != nil:
+		return *v.UInt8
+	case v.UInt32 != nil:
+		return *v.UInt32
 	case v.Record != nil:
+		// A well-known record (docs/tensor-quantized.md) is resolved from the built-in table,
+		// which every registry answers first, never from the fixture's records.
 		def, ok := registry.ByID(v.Record.TypeDefID)
 		if !ok {
 			t.Fatalf("no record type %d", v.Record.TypeDefID)
@@ -286,7 +301,34 @@ func leaseValue(t *testing.T, registry *data.TypeRegistry, raw json.RawMessage) 
 	return nil
 }
 
-func dtypeName(element data.TruIdentifier) string { return strings.ToLower(element.String()) }
+// dtypeName is the dtype of an element type, from the fixture's dtype table.
+func dtypeName(element data.TruIdentifier) string { return data.FixtureDtypeName(element) }
+
+// describeRecord is a record a receiver read, its id as a decimal string. A field that is Null
+// is {"null":true}, and a number takes its kind from the field's declared TRU (UInt8 is "uint8",
+// UInt32 is "uint32").
+func describeRecord(t *testing.T, def *data.TypeDefinition, values []any) any {
+	t.Helper()
+	fields := make([]any, len(values))
+	for i, field := range values {
+		if field == nil {
+			fields[i] = map[string]any{"null": true}
+			continue
+		}
+		if n, ok := data.ToInt64(field); ok && def.Properties[i].ValueType != nil {
+			switch def.Properties[i].ValueType.Identifier() {
+			case data.TruUInt8:
+				fields[i] = map[string]any{"uint8": n}
+				continue
+			case data.TruUInt32:
+				fields[i] = map[string]any{"uint32": n}
+				continue
+			}
+		}
+		fields[i] = describeLease(t, field)
+	}
+	return map[string]any{"record": map[string]any{"typeDefId": strconv.FormatUint(def.ID, 10), "fields": fields}}
+}
 
 // describeLease is a value a receiver read, as the lease sections write it; a tuple by its
 // elements alone.
@@ -296,13 +338,19 @@ func describeLease(t *testing.T, value any) any {
 	case *data.LeaseRef:
 		return map[string]any{"lease": v.LeaseID, "head": map[string]any{"dtype": dtypeName(v.Head.Element), "shape": v.Head.Shape}}
 	case *data.LeasedRecord:
-		fields := make([]any, len(v.Values))
-		for i, field := range v.Values {
-			fields[i] = describeLease(t, field)
+		return describeRecord(t, v.Definition, v.Values)
+	case data.QuantizedTensor:
+		def, _ := data.WellKnownByID(data.QuantizedTensorTypeDefID)
+		var axis, scale any
+		if v.Axis != nil {
+			axis = *v.Axis
 		}
-		return map[string]any{"record": map[string]any{"typeDefId": v.Definition.ID, "fields": fields}}
+		if v.Scale != nil {
+			scale = v.Scale
+		}
+		return describeRecord(t, def.Definition, []any{axis, v.BlockSize, v.Packing, scale, v.Values, v.Width, v.ZeroPoint})
 	case leasedLayer:
-		return map[string]any{"record": map[string]any{"typeDefId": 1, "fields": []any{
+		return map[string]any{"record": map[string]any{"typeDefId": "1", "fields": []any{
 			describeLease(t, v.Weights), describeLease(t, v.Moments), describeLease(t, v.Bias), describeLease(t, v.Label)}}}
 	case data.TypedTuple:
 		elements := make([]any, len(v.Values))
@@ -342,9 +390,10 @@ func comparableLease(t *testing.T, raw json.RawMessage) any {
 	}
 	if record, ok := v["record"]; ok {
 		var parts struct {
-			TypeDefID uint64            `json:"typeDefId"`
+			TypeDefID string            `json:"typeDefId"`
 			Fields    []json.RawMessage `json:"fields"`
 		}
+
 		_ = json.Unmarshal(record, &parts)
 		fields := make([]any, len(parts.Fields))
 		for i, field := range parts.Fields {

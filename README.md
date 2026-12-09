@@ -34,7 +34,7 @@ go get github.com/esiur/esiur-go
 | Remote resources (`ep.RemoteResource`): attach/get, TypeDef fetching, property snapshots and notifications, calls, writes, ref-counted event subscriptions, resource references (including cycles) | Done. Not yet: streaming functions, historical replay, reattach, TypeDef sync, records/enums from a peer's TypeDefs |
 | Hosting (`resource`): `Base`, `Property[T]`, `Event[T]`, exported methods, `Instance`, `Warehouse`, `MemoryStore`, permissions managers | Done. Not yet: static functions, historical members, persistent stores |
 | Server-side handlers: attach, detach, link lookup, TypeDef by id / by resource, invoke, set property, subscribe, unsubscribe | Done. Answered `NotImplemented`: reattach, TypeDef sync, query, create/delete/move, streams, journal |
-| Tensors: `data.Tensor[E]`, `data.TensorType`, `data.T.Tensor`, Float16 and BFloat16 elements, packed lists of `float32`/`float64`, declared shapes checked on properties, arguments, events and return values, arguments and return values above the limits leased (`ep.TensorLease`) | Done, checked against the shared `tensor-v1.json` vectors and a live esiur-ts peer. Not yet: casting a slice to a declared tensor, the JSON form |
+| Tensors: `data.Tensor[E]`, `data.TensorType`, `data.T.Tensor`, Float16, BFloat16, Float8E4M3 and Float8E5M2 elements, the well-known `data.QuantizedTensor` record, packed lists of `float32`/`float64`, declared shapes checked on properties, arguments, events and return values, arguments and return values above the limits leased (`ep.TensorLease`) | Done, checked against the shared `tensor-v1.json` vectors and a live esiur-ts peer. Not yet: casting a slice to a declared tensor, the JSON form |
 | Region updates: `Instance.ModifiedRegion`, `resource.RegionStore`, `PropertyRegionModified` on both sides | Done, both directions against esiur-ts. A proxy that misses an update detaches and attaches again (no reattach yet). No journal, so regions are not recorded |
 | Protocol version 2 and 16-bit member indexes | Done. A peer that states another version, or none, is refused in the handshake |
 | Transports: WebSocket (subprotocol `EP`, via `github.com/coder/websocket`) and TCP, client and server | Done. HTTP long-poll not started |
@@ -56,7 +56,8 @@ The Go type of a value picks its wire type, the way esiur-dotnet does:
 | `data.UUID`, `data.Decimal`, `data.Int128`, `data.UInt128`, `data.Char16` | UUID, Decimal128, Int128, UInt128, Char16 |
 | `[]any`, `data.Map` | List, Map (self-describing; `Map` keeps order) |
 | `[]T`, `map[K]V` | TypedList\<T\>, TypedMap\<K,V\> (keys sorted); `[]float32` and `[]float64` are one packed block of little-endian elements |
-| `*data.Tensor[E]` (`Shape []int`, `Data []E`) | Tensor: a descriptor, then the raw little-endian elements. Decodes to the `*data.Tensor[E]` of its element type, `E` being `bool`, an integer of 8 to 64 bits, `float32`, `float64`, `data.Float16` or `data.BFloat16` |
+| `*data.Tensor[E]` (`Shape []int`, `Data []E`) | Tensor: a descriptor, then the raw little-endian elements. Decodes to the `*data.Tensor[E]` of its element type, `E` being `bool`, an integer of 8 to 64 bits, `float32`, `float64`, `data.Float16`, `data.BFloat16`, `data.Float8E4M3` or `data.Float8E5M2` |
+| `data.QuantizedTensor`, `*data.QuantizedTensor` | The well-known record `Esiur.QuantizedTensor` (TypeDef `0xFFFFFFFFFFFFFF01`, `data.T.QuantizedTensor`; the pointer is its nullable form). Built in, so it needs no registry and decodes from any peer |
 | `data.TypedList`, `data.TypedMap`, `data.TypedTuple` | typed values with explicit Trus (`data.T.I32`, `data.T.List(...)`) |
 | `data.Tru`, `*data.TypeDefInfo` | TRU, TypeDef |
 | registered struct / named integer | record / enum (`TypeRegistry.RegisterRecord`, `RegisterEnum`) |
@@ -159,6 +160,22 @@ of leased arguments per connection and a caller `MaximumResultLoad` (256 MiB) pe
 read. A handle belongs to the session it came from, and a result handle that is never released
 ends after `LeaseIdleTimeout` (60 s) on the node. Events are not leased: an event whose argument a
 subscriber's limits refuse is skipped for that subscriber (`Connection.OnEventRefused`).
+
+### FP8 and quantized tensors
+
+`data.Float8E4M3` (OCP E4M3, largest finite 448, no infinities) and `data.Float8E5M2` (OCP E5M2)
+are tensor elements of one byte, carried as their bits (`docs/tensor-quantized.md` of
+esiur-dotnet). `data.Float8E4M3FromFloat64(f, saturate)` narrows a number, rounding to nearest even
+once; without `saturate` an overflow becomes NaN in E4M3 and an infinity in E5M2, and with it the
+largest finite value. `Float8E4M3From(float32)` uses the default rule and `.Float32()` widens
+exactly; the E5M2 functions are named alike.
+
+`data.QuantizedTensor` holds quantized values (`int8`, `uint8`, `int16`, `uint16`, `int32` or FP8,
+or 4-bit values packed two to a byte) with their `float32` scale, zero point, axis and block size:
+per tensor, per axis or blocked, the forms of ONNX `QuantizeLinear` and PyTorch. Every Esiur
+library has it built in. It is checked where it meets a member (`Validate`), and `Dequantize`
+gives a `*data.Tensor[float32]`. A record received under the handle API, a `*data.LeasedRecord`,
+is made whole with `data.QuantizedTensorFromLeased(ctx, record)`.
 
 ## Using remote resources
 

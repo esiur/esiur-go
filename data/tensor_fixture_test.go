@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -116,9 +117,40 @@ func unhex(t *testing.T, s string) []byte {
 	return b
 }
 
-// elementNamed finds an element type by its name in either spelling: "Float32" or "float32".
+// fixtureDtypes is the dtype of each element type, as the fixture's JSON and lease sections
+// write it: the lowercased element name, except for the two FP8 types, whose dtype names the
+// variant (docs/tensor-quantized.md, "JSON"). Go has no JSON form, so the table is the tests'.
+var fixtureDtypes = func() map[TruIdentifier]string {
+	names := map[TruIdentifier]string{}
+	for id := range tensorElementSizes {
+		names[id] = strings.ToLower(id.String())
+	}
+	names[TruFloat8E4M3] = "float8_e4m3fn"
+	names[TruFloat8E5M2] = "float8_e5m2"
+	return names
+}()
+
+// fixtureDtypeName is the dtype of an element type.
+func fixtureDtypeName(element TruIdentifier) string { return fixtureDtypes[element] }
+
+// fixtureElementOfDtype is the element type of a dtype; false for a name that is none.
+func fixtureElementOfDtype(dtype string) (TruIdentifier, bool) {
+	for id, name := range fixtureDtypes {
+		if name == dtype {
+			return id, true
+		}
+	}
+	return 0, false
+}
+
+// elementNamed finds an element type by its name in either spelling: "Float32" or its dtype,
+// "float32", "float8_e4m3fn". ParseTensorType folds "bfloat16" to BFloat16 but never
+// "float8_e4m3fn" to Float8E4M3, so the dtype table is read first.
 func elementNamed(t *testing.T, name string) TruPrimitive {
 	t.Helper()
+	if id, ok := fixtureElementOfDtype(name); ok {
+		return TruPrimitive{Kind: id}
+	}
 	d, err := ParseTensorType(name)
 	if err != nil {
 		t.Fatal(err)
@@ -140,8 +172,21 @@ func TestTheFixtureIsTheOneThisLibrarySpeaks(t *testing.T) {
 	if f.FixtureVersion != 1 || f.ProtocolVersion != 2 {
 		t.Fatalf("fixture %d of protocol %d", f.FixtureVersion, f.ProtocolVersion)
 	}
-	if len(f.Descriptors) != 40 || len(f.Tensors) != 60 || len(f.Rejects) != 27 || len(f.Regions) != 63 {
+	if len(f.Descriptors) != 44 || len(f.Tensors) != 70 || len(f.Rejects) != 33 || len(f.Regions) != 69 {
 		t.Fatal("the fixture is not the one these tests were written for")
+	}
+	// The element types of the fixture are this library's: every one, and no other.
+	elements := map[string]bool{}
+	for _, e := range f.Tensors {
+		elements[e.Element] = true
+	}
+	if len(elements) != len(tensorElementSizes) || len(fixtureDtypes) != len(tensorElementSizes) {
+		t.Fatalf("the fixture has %d element types; this library has %d", len(elements), len(tensorElementSizes))
+	}
+	for name := range elements {
+		if TensorElementSize(elementNamed(t, name).Kind) == 0 {
+			t.Fatalf("%s is not an element type here", name)
+		}
 	}
 }
 

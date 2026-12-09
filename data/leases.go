@@ -363,7 +363,9 @@ func (p *Parser) leasedItem(current, previous *ParsedTdu, depth int, onHead head
 	if current.Class == TduTyped && current.Identifier == IDTyped {
 		switch tru := current.Metadata.(type) {
 		case TruTypeDef:
-			if !tru.Remote && p.Types != nil {
+			// A well-known record is found without a registry (ByID answers it on a nil one), so
+			// its fields are lease positions on every connection.
+			if !tru.Remote {
 				if def, ok := p.Types.ByID(tru.TypeID); ok && def.Kind == KindRecord {
 					values, heads, err := p.recordValues(current, def, depth, onHead)
 					if err != nil {

@@ -88,8 +88,12 @@ func (r *TypeRegistry) allocate(requested uint64) (uint64, error) {
 }
 
 // Add registers a prebuilt definition (for example one received from a peer). A zero ID is
-// allocated.
+// allocated. An id in the range reserved for well-known definitions, and the name of one, are
+// refused.
 func (r *TypeRegistry) Add(def *TypeDefinition) (*TypeDefinition, error) {
+	if err := RefuseWellKnownRegistration(def.ID, def.Name, def.GoType); err != nil {
+		return nil, err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.add(def)
@@ -116,6 +120,8 @@ func (r *TypeRegistry) add(def *TypeDefinition) (*TypeDefinition, error) {
 // RegisterRecord registers the struct type of sample (a value or pointer) as a record. Its
 // exported fields are the record's properties in declaration order; an `esiur:"name"` tag
 // renames one and `esiur:"-"` skips it. An empty name uses the Go type name; id 0 allocates one.
+// An id in the range reserved for well-known definitions, the name of one and its Go type are
+// refused.
 func (r *TypeRegistry) RegisterRecord(sample any, name string, id uint64) (*TypeDefinition, error) {
 	t := reflect.TypeOf(sample)
 	for t != nil && t.Kind() == reflect.Pointer {
@@ -126,6 +132,9 @@ func (r *TypeRegistry) RegisterRecord(sample any, name string, id uint64) (*Type
 	}
 	if name == "" {
 		name = t.Name()
+	}
+	if err := RefuseWellKnownRegistration(id, name, t); err != nil {
+		return nil, err
 	}
 	var props []TypeDefProperty
 	seen := map[string]bool{}
@@ -193,8 +202,12 @@ func (r *TypeRegistry) RegisterEnum(sample any, name string, id uint64, constant
 	return r.Add(&TypeDefinition{ID: id, Kind: KindEnum, Name: name, Constants: defs, GoType: t})
 }
 
-// ByID returns the definition registered under id.
+// ByID returns the definition registered under id. A well-known definition is found in every
+// registry, a nil one included.
 func (r *TypeRegistry) ByID(id uint64) (*TypeDefinition, bool) {
+	if w, ok := WellKnownByID(id); ok {
+		return w.Definition, true
+	}
 	if r == nil {
 		return nil, false
 	}
@@ -204,8 +217,12 @@ func (r *TypeRegistry) ByID(id uint64) (*TypeDefinition, bool) {
 	return d, ok
 }
 
-// ByGoType returns the definition registered for t.
+// ByGoType returns the definition registered for t. A well-known definition is found in every
+// registry, a nil one included.
 func (r *TypeRegistry) ByGoType(t reflect.Type) (*TypeDefinition, bool) {
+	if d, ok := wellKnownByGoType(t); ok {
+		return d, true
+	}
 	if r == nil || t == nil {
 		return nil, false
 	}
@@ -262,7 +279,7 @@ func (r *TypeRegistry) NameOf(id uint64) (string, error) {
 	return "", fmt.Errorf("esiur: TypeDef %d is not registered", id)
 }
 
-// Len is the number of registered definitions.
+// Len is the number of registered definitions; the well-known definitions are not counted.
 func (r *TypeRegistry) Len() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

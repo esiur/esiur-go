@@ -163,13 +163,21 @@ func TestTensorNotificationsMatchTheSharedVectors(t *testing.T) {
 		} `json:"notifications"`
 	}
 	must(t, json.Unmarshal(raw, &fixture))
-	if len(fixture.Notifications) != 36 {
+	if len(fixture.Notifications) != 37 {
 		t.Fatalf("%d notifications", len(fixture.Notifications))
 	}
+	// The dtype names the FP8 variant (docs/tensor-quantized.md, "JSON"), which
+	// ParseTensorType does not fold to the element name.
+	dtypes := map[string]string{"float8_e4m3fn": "Float8E4M3", "float8_e5m2": "Float8E5M2"}
 	for _, e := range fixture.Notifications {
 		t.Run(e.Name, func(t *testing.T) {
-			element, err := data.ParseTensorType(e.Dtype)
+			name := e.Dtype
+			if element, ok := dtypes[name]; ok {
+				name = element
+			}
+			element, err := data.ParseTensorType(name)
 			must(t, err)
+
 			elements, _ := hex.DecodeString(e.Data)
 			tensor, err := data.TensorFromBytes(data.TruPrimitive{Kind: element.Element}, e.Shape, elements)
 			must(t, err)

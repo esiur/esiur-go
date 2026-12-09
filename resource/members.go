@@ -32,15 +32,18 @@ func (p *Property[T]) Get() T {
 
 // Set changes the value and notifies the peers attached to the resource. It panics with a
 // *data.TensorDeclarationError when the value is a tensor the property's declaration does not
-// accept; TrySet returns that error instead.
+// accept, and with a *data.QuantizedTensorError when it is a data.QuantizedTensor that breaks
+// the rules of its own (docs/tensor-quantized.md, "Validation"); TrySet returns that error
+// instead.
 func (p *Property[T]) Set(value T) {
 	if err := p.TrySet(value); err != nil {
 		panic(err)
 	}
 }
 
-// TrySet is Set that returns the error of a tensor the declaration does not accept. The
-// property keeps its value then, and nobody is notified.
+// TrySet is Set that returns the error of a tensor the declaration does not accept, or of a
+// QuantizedTensor that breaks its rules. The property keeps its value then, and nobody is
+// notified.
 func (p *Property[T]) TrySet(value T) error {
 	p.mu.Lock()
 	if p.declared != nil {
@@ -48,6 +51,11 @@ func (p *Property[T]) TrySet(value T) error {
 			p.mu.Unlock()
 			return err
 		}
+	}
+	// A QuantizedTensor is checked whatever the property declares, before it is stored.
+	if err := data.ValidateQuantized(any(value)); err != nil {
+		p.mu.Unlock()
+		return err
 	}
 	p.value = value
 	instance, index := p.instance, p.index
@@ -75,7 +83,17 @@ func (p *Property[T]) bind(instance *Instance, index int) {
 	p.mu.Unlock()
 }
 
-func (p *Property[T]) getAny() any { return p.Get() }
+// getAny is the value the property is sent and read as. An unset Property[data.QuantizedTensor]
+// holds the zero record, which no rule accepts; it is read as Null, as an unset record property
+// is in the other libraries, so the resource still attaches. A record that was set is never the
+// zero one, since Set refuses it.
+func (p *Property[T]) getAny() any {
+	v := p.Get()
+	if q, ok := any(v).(data.QuantizedTensor); ok && reflect.ValueOf(q).IsZero() {
+		return nil
+	}
+	return v
+}
 
 func (p *Property[T]) setAny(v reflect.Value) error {
 	var value T
@@ -109,7 +127,8 @@ type Event[T any] struct {
 
 // Emit raises the event: local listeners run, then attached peers that want it are told. It
 // panics with a *data.TensorDeclarationError when the value is a tensor the event's declaration
-// does not accept.
+// does not accept, and with a *data.QuantizedTensorError when it is a data.QuantizedTensor that
+// breaks the rules of its own; nobody is told then.
 func (e *Event[T]) Emit(value T) {
 	e.mu.Lock()
 	if e.declared != nil {
@@ -117,6 +136,10 @@ func (e *Event[T]) Emit(value T) {
 			e.mu.Unlock()
 			panic(err)
 		}
+	}
+	if err := data.ValidateQuantized(any(value)); err != nil {
+		e.mu.Unlock()
+		panic(err)
 	}
 	listeners := append([]*func(T){}, e.listeners...)
 	instance, index := e.instance, e.index

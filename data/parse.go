@@ -413,13 +413,15 @@ func (p *Parser) defined(t *ParsedTdu, tru TruTypeDef, depth int) (any, error) {
 	if tru.Remote {
 		return nil, parseErr("Remote type definitions require a connection.")
 	}
-	if p.Types == nil {
-		return nil, parseErr("TypeDef %d cannot be decoded without a TypeRegistry.", tru.TypeID)
-	}
+	// A well-known definition is found without a registry (ByID answers it on a nil one).
 	def, ok := p.Types.ByID(tru.TypeID)
 	if !ok {
+		if p.Types == nil {
+			return nil, parseErr("TypeDef %d cannot be decoded without a TypeRegistry.", tru.TypeID)
+		}
 		return nil, parseErr("TypeDef %d is not registered.", tru.TypeID)
 	}
+
 	switch def.Kind {
 	case KindEnum:
 		if t.PayloadLength != 1 {

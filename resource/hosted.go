@@ -407,6 +407,11 @@ func (f *HostedFunction) Call(ctx context.Context, r Resource, args []any) (any,
 				return nil, err
 			}
 		}
+		// A QuantizedTensor argument is checked by the rules of its own (docs/tensor-quantized.md,
+		// "Validation"), whatever the parameter declares.
+		if err := data.ValidateQuantized(arg); err != nil {
+			return nil, err
+		}
 		v, err := data.Convert(arg, pt)
 		if err != nil {
 			return nil, fmt.Errorf("esiur: argument %d of %s: %w", i, f.Name, err)
@@ -414,16 +419,22 @@ func (f *HostedFunction) Call(ctx context.Context, r Resource, args []any) (any,
 		in = append(in, v)
 	}
 	out := f.Method.Func.Call(in)
+	// The function's own error comes first: a failing function conventionally returns the zero
+	// value beside it, and that value is not checked as a result.
+	if f.ReturnsErr {
+		if e := out[len(out)-1]; !e.IsNil() {
+			return nil, e.Interface().(error)
+		}
+	}
 	var result any
 	if f.HasResult {
 		result = out[0].Interface()
 		if err := data.CheckTensor(fmt.Sprintf("Return value of `%s`", f.Name), f.Returns, result); err != nil {
 			return nil, err
 		}
-	}
-	if f.ReturnsErr {
-		if e := out[len(out)-1]; !e.IsNil() {
-			return nil, e.Interface().(error)
+		// A QuantizedTensor result that breaks its rules is answered as a refused one is.
+		if err := data.ValidateQuantized(result); err != nil {
+			return nil, err
 		}
 	}
 	return result, nil

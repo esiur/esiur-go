@@ -38,6 +38,12 @@ const (
 	TruFloat16 TruIdentifier = 0x18
 	// TruBFloat16 is valid only as the element type of a tensor.
 	TruBFloat16 TruIdentifier = 0x19
+	// TruFloat8E4M3 is OCP E4M3 (float8_e4m3fn: bias 7, no infinities, NaN only at S.1111.111,
+	// largest finite 448). It is valid only as the element type of a tensor.
+	TruFloat8E4M3 TruIdentifier = 0x1A
+	// TruFloat8E5M2 is OCP E5M2 (float8_e5m2, the upper byte of a binary16). It is valid only as
+	// the element type of a tensor.
+	TruFloat8E5M2 TruIdentifier = 0x1B
 
 	TruLocalType8   TruIdentifier = 0x40
 	TruRemoteType8  TruIdentifier = 0x41
@@ -70,8 +76,17 @@ var truNames = map[TruIdentifier]string{
 	TruList: "List", TruMap: "Map", TruTypedList: "TypedList", TruTypedMap: "TypedMap",
 	TruTuple2: "Tuple2", TruTuple3: "Tuple3", TruTuple4: "Tuple4", TruTuple5: "Tuple5",
 	TruTuple6: "Tuple6", TruTuple7: "Tuple7", TruFloat16: "Float16", TruBFloat16: "BFloat16",
-	TruTensor: "Tensor",
+	TruFloat8E4M3: "Float8E4M3", TruFloat8E5M2: "Float8E5M2", TruTensor: "Tensor",
 }
+
+// tensorOnly is the identifiers that are valid only as the element type of a tensor: never a TRU
+// of their own, the element of a typed list, the value of a typed map or inside a tuple.
+var tensorOnly = map[TruIdentifier]bool{
+	TruFloat16: true, TruBFloat16: true, TruFloat8E4M3: true, TruFloat8E5M2: true,
+}
+
+// IsTensorOnly reports an identifier that is valid only as the element type of a tensor.
+func (id TruIdentifier) IsTensorOnly() bool { return tensorOnly[id] }
 
 func (id TruIdentifier) String() string {
 	if name, ok := truNames[id]; ok {
@@ -297,7 +312,7 @@ func parseTru(data []byte, offset, ends, depth, maxDepth int) (Tru, int, error) 
 	id := TruIdentifier(header & 0x7F)
 
 	if header&0x40 == 0 {
-		if id == TruFloat16 || id == TruBFloat16 {
+		if id.IsTensorOnly() {
 			return nil, 0, parseErr("%s is valid only as the element type of a tensor.", id)
 		}
 		return TruPrimitive{Kind: id, IsNullable: nullable}, 1, nil
@@ -321,6 +336,13 @@ func parseTru(data []byte, offset, ends, depth, maxDepth int) (Tru, int, error) 
 		for i := 0; i < width; i++ {
 			typeID |= uint64(data[offset+i]) << (8 * i)
 		}
+		// An id in the reserved range is a well-known definition, written as LocalType64 only,
+		// and taken from the built-in table, never from a registry or a peer.
+		if IsWellKnownTypeDefID(typeID) {
+			if _, known := WellKnownByID(typeID); remote || !known {
+				return nil, 0, wellKnownReferenceError(typeID, remote)
+			}
+		}
 		return TruTypeDef{TypeID: typeID, IsNullable: nullable, Remote: remote}, 1 + width, nil
 	}
 
@@ -339,7 +361,10 @@ func parseTru(data []byte, offset, ends, depth, maxDepth int) (Tru, int, error) 
 // TruTypes is the namespace of ready-made Trus exposed as T: T.I32, T.List(T.String), ...
 type TruTypes struct {
 	Void, Dynamic, Bool, Char, U8, I8, U16, I16, U32, I32, U64, I64, U128, I128,
-	F16, BF16, F32, F64, Decimal, String, RawData, DateTime, Resource, Record, DynList, DynMap TruPrimitive
+	F16, BF16, F8E4M3, F8E5M2, F32, F64, Decimal, String, RawData, DateTime, Resource, Record, DynList, DynMap TruPrimitive
+	// QuantizedTensor declares a member of the well-known record Esiur.QuantizedTensor
+	// (LocalType64 0xFFFFFFFFFFFFFF01); T.Nullable(T.QuantizedTensor) is its nullable form.
+	QuantizedTensor TruTypeDef
 }
 
 // List is a typed list of element.
@@ -375,8 +400,10 @@ var T = TruTypes{
 	U8: prim(TruUInt8), I8: prim(TruInt8), U16: prim(TruUInt16), I16: prim(TruInt16),
 	U32: prim(TruUInt32), I32: prim(TruInt32), U64: prim(TruUInt64), I64: prim(TruInt64),
 	U128: prim(TruUInt128), I128: prim(TruInt128), F16: prim(TruFloat16), BF16: prim(TruBFloat16),
+	F8E4M3: prim(TruFloat8E4M3), F8E5M2: prim(TruFloat8E5M2),
 	F32: prim(TruFloat32), F64: prim(TruFloat64),
 	Decimal: prim(TruDecimal), String: prim(TruString), RawData: prim(TruRawData),
 	DateTime: prim(TruDateTime), Resource: prim(TruResource), Record: prim(TruRecord),
 	DynList: prim(TruList), DynMap: prim(TruMap),
+	QuantizedTensor: TruTypeDef{TypeID: QuantizedTensorTypeDefID},
 }

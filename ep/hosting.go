@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"reflect"
 	"sync"
 	"time"
 
@@ -432,11 +433,24 @@ func (h *hostedSession) typeDefByID(callbackID uint32, tdu *data.ParsedTdu) erro
 	if err != nil {
 		return err
 	}
-	id, err := integer(values[0], "type id")
+	// A TypeDef id is 64 bits wide: the well-known range (docs/tensor-quantized.md) is above
+	// 2^63, which a signed read would refuse.
+	id, err := unsignedID(values[0], "type id")
 	if err != nil {
 		return err
 	}
-	hosted, ok := h.warehouse.TypeByID(uint64(id))
+	if data.IsWellKnownTypeDefID(id) {
+		// A well-known definition is answered from its fixed TypeDefInfo, never composed.
+		builtIn, ok := data.WellKnownByID(id)
+		if !ok {
+			return refuse(core.TypeDefNotFound, "")
+		}
+		if err := h.permit(nil, security.ActionViewTypeDef, nil, core.NotAllowed); err != nil {
+			return err
+		}
+		return h.conn.SendReply(packet.ReplyCompleted, callbackID, builtIn.Answer)
+	}
+	hosted, ok := h.warehouse.TypeByID(id)
 	if !ok {
 		return refuse(core.TypeDefNotFound, "")
 	}
@@ -444,6 +458,22 @@ func (h *hostedSession) typeDefByID(callbackID uint32, tdu *data.ParsedTdu) erro
 		return err
 	}
 	return h.typeDefReply(callbackID, hosted.Info)
+}
+
+// unsignedID reads a non-negative integer of up to 64 bits.
+func unsignedID(value any, what string) (uint64, error) {
+	if _, isBool := value.(bool); !isBool {
+		rv := reflect.ValueOf(value)
+		switch rv.Kind() {
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			return rv.Uint(), nil
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			if rv.Int() >= 0 {
+				return uint64(rv.Int()), nil
+			}
+		}
+	}
+	return 0, refuse(core.ParseError, "The %s must be an integer.", what)
 }
 
 func (h *hostedSession) typeDefByResourceID(callbackID uint32, tdu *data.ParsedTdu) error {

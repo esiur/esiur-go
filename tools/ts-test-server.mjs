@@ -3,7 +3,8 @@
 // tensor property (sys/model), prints {"port": ..., "greeterId": ..., "otherId": ...} on one
 // line, and runs until stdin closes. sys/large has a tensor that is larger than the limits the
 // interop tests give a client, and takes region writes. sys/model also has functions that take
-// and return tensors above the limits, which are leased.
+// and return tensors above the limits, which are leased. sys/quant has FP8 and QuantizedTensor
+// members.
 // Usage: node tools/ts-test-server.mjs [path-to-esiur-ts] [options-json]
 // options: {inlineTensorLimit} (the EpServer option of that name).
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -27,6 +28,8 @@ import { Ruling } from "${root}/src/security/permissions/Ruling.ts";
 import { PasswordAuthenticationProvider, IdentityPassword, PasswordHash } from "${root}/src/security/providers/index.ts";
 import { AesEncryptionProvider } from "${root}/src/security/cryptography/AesEncryptionProvider.ts";
 import { stringToBytes } from "${root}/src/data/DC.ts";
+import { TruIdentifier } from "${root}/src/data/TruIdentifier.ts";
+import { QuantizedTensor } from "${root}/src/resource/QuantizedTensor.ts";
 
 // Writing a property is denied unless a permissions manager allows it; this one allows everything.
 class AllowAll {
@@ -154,6 +157,28 @@ class Large extends Resource {
   }
 }
 
+// The well-known record Esiur.QuantizedTensor (docs/tensor-quantized.md, "Live exchange"): an FP8
+// tensor property, a QuantizedTensor property, and a function that returns its record with
+// every FP8 element of the values negated (only the sign bit changes) and the scale doubled.
+class Quant extends Resource {
+  @Export(t.tensor(t.f8e4m3, [2, 2])) accessor weights = new Tensor(t.f8e4m3, [2, 2], new Uint8Array([0x38, 0xc0, 0x30, 0x7e]));
+  @Export(t.nullable(t.quantizedTensor)) accessor record: QuantizedTensor | null = new QuantizedTensor({
+    Scale: new Tensor(t.f32, [], new Float32Array([0.5])),
+    Values: new Tensor(t.f8e5m2, [5], new Uint8Array([0x3c, 0x7e, 0x80, 0x7b, 0x01])),
+  });
+
+  @Export(t.quantizedTensor, [t.quantizedTensor]) requantize(q: QuantizedTensor): QuantizedTensor {
+    const values = q.Values as Tensor;
+    const scale = q.Scale as Tensor;
+    const fp8 = values.element === TruIdentifier.Float8E4M3 || values.element === TruIdentifier.Float8E5M2;
+    return new QuantizedTensor({
+      Axis: q.Axis, BlockSize: q.BlockSize, Packing: q.Packing, Width: q.Width, ZeroPoint: q.ZeroPoint,
+      Values: fp8 ? new Tensor(values.element, values.shape, Uint8Array.from(values.data as Uint8Array, (v) => v ^ 0x80)) : values,
+      Scale: new Tensor(t.f32, scale.shape, Float32Array.from(scale.data as Float32Array, (v) => v * 2)),
+    });
+  }
+}
+
 const warehouse = new Warehouse();
 warehouse.registerManager(new AllowAll() as never, true);
 warehouse.registerAuthenticationProvider(new Accounts());
@@ -163,6 +188,7 @@ const greeter = await warehouse.put("sys/greeter", new Greeter());
 const other = await warehouse.put("sys/other", new Greeter());
 await warehouse.put("sys/model", new Model());
 await warehouse.put("sys/large", new Large());
+await warehouse.put("sys/quant", new Quant());
 await warehouse.open();
 // Two resources that refer to each other.
 greeter.partner = other;

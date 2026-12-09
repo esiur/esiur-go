@@ -193,6 +193,10 @@ func (w *Warehouse) nameOfLocked(pendingID uint64, pendingName string) data.Name
 		if h, ok := w.typesByID[id]; ok {
 			return h.Name(), nil
 		}
+		// A well-known definition is named from the built-in table, with or without a registry.
+		if builtIn, ok := data.WellKnownByID(id); ok {
+			return builtIn.Definition.Name, nil
+		}
 		if w.Registry != nil {
 			return w.Registry.NameOf(id)
 		}

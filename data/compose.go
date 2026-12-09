@@ -274,11 +274,11 @@ func (c *Composer) value(value any, depth int) *ctdu {
 		return c.tdu(v.Interface(), depth)
 	}
 
-	if c.Types != nil {
-		if def, ok := c.Types.DefinitionOf(value); ok {
-			return c.defined(value, def, depth)
-		}
+	// A well-known record is found without a registry (DefinitionOf answers it on a nil one).
+	if def, ok := c.Types.DefinitionOf(value); ok {
+		return c.defined(value, def, depth)
 	}
+
 	if r, ok := c.asResource(value); ok {
 		return composeResource(r)
 	}

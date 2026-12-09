@@ -156,6 +156,10 @@ func NewZeroTensor(element TruIdentifier, shape []int) (AnyTensor, error) {
 		return &Tensor[Float16]{sizes, make([]Float16, count)}, nil
 	case TruBFloat16:
 		return &Tensor[BFloat16]{sizes, make([]BFloat16, count)}, nil
+	case TruFloat8E4M3:
+		return &Tensor[Float8E4M3]{sizes, make([]Float8E4M3, count)}, nil
+	case TruFloat8E5M2:
+		return &Tensor[Float8E5M2]{sizes, make([]Float8E5M2, count)}, nil
 	case TruUInt32:
 		return &Tensor[uint32]{sizes, make([]uint32, count)}, nil
 	case TruInt32:

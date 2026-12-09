@@ -10,7 +10,10 @@
 // {model: true} it also uses the tensor property of sys/model and reports it under "model". With
 // {leases: true} it only calls the functions of sys/lab with tensors above the limits, prints
 // {"phase":"leases", ...}, and ends after a line on stdin (or its end), still connected until then
-// so the server's lease tables can be checked.
+// so the server's lease tables can be checked. With {quantized: true} it only uses the
+// QuantizedTensor members of sys/quantizer: it prints {"phase":"connected"} once it has the
+// resource and goes on after a line on stdin, so the node can watch the leases of the calls; then
+// it prints {"phase":"quantized", ...} and ends after a line on stdin.
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -29,6 +32,8 @@ import { AesEncryptionProvider } from "${root}/src/security/cryptography/AesEncr
 import { stringToBytes } from "${root}/src/data/DC.ts";
 import { t } from "${root}/src/data/descriptors.ts";
 import { Tensor } from "${root}/src/data/Tensor.ts";
+import { QuantizedTensor } from "${root}/src/resource/QuantizedTensor.ts";
+import { TensorLease } from "${root}/src/protocol/EpConnectionLeases.ts";
 
 const options = ${JSON.stringify(options)};
 // This client hosts the server account (so it can check the server) and proves its own identity.
@@ -94,6 +99,74 @@ if (options.leases) {
     report.returned = await lab.sum(handle);
     handle.release();
     report.released = handle.isReleased;
+  } catch (e) {
+    report.error = message(e);
+  }
+  print(report);
+  await new Promise((resolve) => {
+    process.stdin.once("data", resolve);
+    process.stdin.once("end", resolve);
+    process.stdin.resume();
+  });
+  connection.close();
+  process.exit(0);
+}
+if (options.quantized) {
+  // The well-known record Esiur.QuantizedTensor with a node hosting a Quantizer
+  // (docs/tensor-quantized.md, "Live exchange"): {"phase":"connected"} once the resource is
+  // attached, then, after a line on stdin, one report, {"phase":"quantized", ...}; then the
+  // client waits for a line on stdin, connected, and ends. A tensor is reported as its descriptor
+  // and the hexadecimal of its little-endian elements.
+  const report = { phase: "quantized" };
+  const tensorReport = (v) => v instanceof Tensor
+    ? { type: v.toString(), hex: Buffer.from(v.data.buffer, v.data.byteOffset, v.data.byteLength).toString("hex") } : null;
+  const recordReport = (q) => q instanceof QuantizedTensor ? {
+    Axis: q.Axis, BlockSize: q.BlockSize, Packing: q.Packing, Scale: tensorReport(q.Scale), Values: tensorReport(q.Values),
+    Width: q.Width, ZeroPoint: tensorReport(q.ZeroPoint),
+  } : String(q);
+  const scale = () => new Tensor(t.f32, [], new Float32Array([0.5]));
+  const line = () => new Promise((resolve) => {
+    process.stdin.once("data", resolve);
+    process.stdin.once("end", resolve);
+    process.stdin.resume();
+  });
+  try {
+    const quantizer = await connection.get("sys/quantizer");
+    print({ phase: "connected" });
+    await line();
+    const requantize = quantizer.template.functions.find((f) => f.name === "requantize");
+    report.declared = requantize.returnType.toString();
+    report.weights = tensorReport(quantizer.weights);
+    report.record = recordReport(quantizer.record);
+    // 1, NaN, -0, the largest finite value and the smallest subnormal, there and back.
+    report.e4m3 = recordReport(await quantizer.requantize(new QuantizedTensor({
+      Scale: scale(), Values: new Tensor(t.f8e4m3, [5], new Uint8Array([0x38, 0x7f, 0x80, 0x7e, 0x01])) })));
+    report.e5m2 = recordReport(await quantizer.requantize(new QuantizedTensor({
+      Scale: scale(), Values: new Tensor(t.f8e5m2, [5], new Uint8Array([0x3c, 0x7e, 0x80, 0x7b, 0x01])) })));
+    // Per-channel Int8 values of 64 x 64 above the inline limit of both sides.
+    const large = new QuantizedTensor({
+      Axis: 0,
+      Scale: new Tensor(t.f32, [64], Float32Array.from({ length: 64 }, (_, i) => 1 / (i + 1))),
+      Values: new Tensor(t.i8, [64, 64], Int8Array.from({ length: 64 * 64 }, (_, i) => (i * 7 + 3) << 24 >> 24)),
+    });
+    connection.inlineTensorLimit = 1024;
+    report.int8 = recordReport(await quantizer.requantize(large));
+    // The handle API: the result's Values is a lease handle, and fromLeased loads it.
+    const leased = await connection.invokeLeased(quantizer.ResourceInstanceId, requantize.index, large);
+    const handle = leased.Values;
+    const fromLeased = await QuantizedTensor.fromLeased(leased);
+    report.int8Leased = handle instanceof TensorLease && handle.head.toString() === "Tensor<Int8>[64,64]" &&
+      JSON.stringify(recordReport(fromLeased)) === JSON.stringify(report.int8);
+    handle.release();
+    connection.inlineTensorLimit = 0;
+    // A record that breaks a rule is refused before it is sent; a property written by this client.
+    try {
+      await quantizer.requantize(new QuantizedTensor({ Scale: scale(), Values: new Tensor(t.f32, [1], new Float32Array([1])) }));
+      report.refused = "no error";
+    } catch (e) { report.refused = message(e); }
+    quantizer.record = new QuantizedTensor({
+      Scale: scale(), Values: new Tensor(t.f8e4m3, [5], new Uint8Array([0x38, 0x7f, 0x80, 0x7e, 0x01])) });
+    await sleep(200);
   } catch (e) {
     report.error = message(e);
   }

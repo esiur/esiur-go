@@ -1136,6 +1136,15 @@ func (c *Connection) dispatchReply(action uint8, callbackID uint32, tdu *data.Pa
 		c.endCall(p.call, false)
 	}
 	value, err := c.Decode(tdu)
+	// A QuantizedTensor result that breaks the rules of its own fails the call here, with
+	// Execution RuntimeException (docs/tensor-quantized.md, "Validation"): a Completed reply that
+	// ends a call of a function that does not stream.
+	if err == nil && action == packet.ReplyCompleted && p.call != nil && !streamed {
+		if refused := data.ValidateQuantized(value); refused != nil {
+			c.settle(p, nil, quantizedRefusal(refused))
+			return
+		}
+	}
 	if p.ordered != nil || p.callback != nil {
 		if !final {
 			return // an ordered request, or a lease read, has one answer

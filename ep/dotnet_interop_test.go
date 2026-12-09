@@ -3,6 +3,7 @@ package ep
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/esiur/esiur-go/core"
 	"github.com/esiur/esiur-go/data"
+	"github.com/esiur/esiur-go/packet"
 	"github.com/esiur/esiur-go/resource"
 )
 
@@ -550,6 +552,192 @@ func TestEsiurDotnetClientLeasesArgumentsAndResultsWithAGoNode(t *testing.T) {
 		}
 	}
 	want := []string{"ESIUR-DOTNET-LEASE-ARGUMENT-OK", "ESIUR-DOTNET-LEASE-RESULT-OK", "ESIUR-DOTNET-LEASE-OK"}
+	if !reflect.DeepEqual(printed, want) {
+		t.Fatalf("the client printed %v, want %v:\n%s", printed, want, stdout.String())
+	}
+}
+
+// FP8 tensors and the well-known QuantizedTensor record with esiur-dotnet
+// (docs/tensor-quantized.md, "Live exchange"), both ways. As a node the program hosts
+// sys/quantized (interop/QuantizedProbe.cs): Small (Tensor<Float8E4M3>), Wide
+// (Tensor<Float8E5M2>), Weights (the first example under "Bytes"), NegateAndDouble and Broken,
+// whose result breaks rule 3. As a client in the "quantized" mode it runs
+// interop/QuantizedClient.cs, which leases arguments above 1024 bytes, against a node that hosts
+// the same members under the names of the esiur-ts node and leases results above 1024 bytes.
+
+// isQuantizedType reports whether a declared type is the built-in record, nullable or not.
+func isQuantizedType(declared data.Tru) bool {
+	return reflect.DeepEqual(declared, data.T.QuantizedTensor) || reflect.DeepEqual(declared, data.T.Nullable(data.T.QuantizedTensor))
+}
+
+func TestAGoClientWithoutARegistryExchangesQuantizedTensorsWithAnEsiurDotnetNode(t *testing.T) {
+	endpoint := startDotnetNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	// Below the 4096 bytes of the per-channel values: the node leases them in the result.
+	parser := DefaultParserConfig()
+	parser.MaximumAllocationSize = 2048
+	c, err := Connect(ctx, endpoint, Config{Parser: &parser})
+	must(t, err)
+	defer c.Close()
+	if c.registry != nil {
+		t.Fatal("the client has a TypeRegistry")
+	}
+	probe, err := c.Get(ctx, "sys/quantized")
+	must(t, err)
+
+	// The declarations name the built-in definition, which was never fetched.
+	weightsDef, _ := probe.TypeDef().FindProperty("Weights")
+	negateDef, _ := probe.TypeDef().FindFunction("NegateAndDouble")
+	if weightsDef == nil || !isQuantizedType(weightsDef.ValueType) {
+		t.Fatalf("Weights is declared %v", weightsDef)
+	}
+	if negateDef == nil || !isQuantizedType(negateDef.ReturnType) || !isQuantizedType(negateDef.Arguments[0].ValueType) {
+		t.Fatalf("NegateAndDouble is declared %v", negateDef)
+	}
+
+	// FP8 properties, as the bits they have.
+	small, ok := data.TensorData[data.Float8E4M3](probe.Value("Small"))
+	if !ok || !reflect.DeepEqual(small, []data.Float8E4M3{0x38, 0xC0, 0x7E, 0x7F, 0x01, 0x80}) {
+		t.Fatalf("Small %#v", probe.Value("Small"))
+	}
+	wide, ok := data.TensorData[data.Float8E5M2](probe.Value("Wide"))
+	if !ok || !reflect.DeepEqual(wide, []data.Float8E5M2{0x3C, 0xC0, 0x7B, 0x7C, 0x7E, 0x01}) {
+		t.Fatalf("Wide %#v", probe.Value("Wide"))
+	}
+	// The QuantizedTensor property: the first example under "Bytes".
+	weights := &data.QuantizedTensor{Axis: axis(0), Scale: data.MustTensor([]int{2}, []float32{0.5, 0.25}),
+		Values: data.MustTensor([]int{2, 3}, []int8{1, -2, 3, -4, 5, -6})}
+	sameRecord(t, "Weights", probe.Value("Weights"), weights)
+	if record, ok := probe.Value("Weights").(*data.QuantizedTensor); ok {
+		dequantized, err := record.Dequantize()
+		must(t, err)
+		if !reflect.DeepEqual(dequantized.Data, []float32{0.5, -1, 1.5, -1, 1.25, -1.5}) {
+			t.Fatalf("Weights dequantizes to %v", dequantized.Data)
+		}
+	}
+
+	// FP8 bit patterns, NaN and -0 among them, negated by the node; the scale doubled.
+	for _, element := range []data.TruIdentifier{data.TruFloat8E4M3, data.TruFloat8E5M2} {
+		given, negated := fp8Records(element)
+		v, err := probe.Invoke(ctx, "NegateAndDouble", given)
+		must(t, err)
+		sameRecord(t, "NegateAndDouble of "+element.String(), v, negated)
+	}
+	perAxis := &data.QuantizedTensor{Axis: axis(1), Scale: data.MustTensor([]int{5}, []float32{0.5, 3, 0.125, 7, 1.5}),
+		Values: data.MustTensor([]int{1, 5}, []data.Float8E5M2{0x3C, 0x7E, 0x80, 0x7B, 0x01})}
+	v, err := probe.Invoke(ctx, "NegateAndDouble", perAxis)
+	must(t, err)
+	sameRecord(t, "NegateAndDouble of a per-axis record", v, requantize(perAxis))
+
+	// Per-channel Int8 values above the inline limit of both sides: a head the node reads as a
+	// field of an argument (position 6), and one this client loads as a field of the result
+	// (position 8).
+	c.SetInlineTensorLimit(1024)
+	ids := allocated(c)
+	reads := serveCounting(c)
+	large := perChannelInt8(64, 64)
+	v, err = probe.Invoke(ctx, "NegateAndDouble", large)
+	must(t, err)
+	sameRecord(t, "NegateAndDouble of per-channel Int8", v, requantize(large))
+	if got := ids(); len(got) != 1 || reads.count.Load() == 0 {
+		t.Fatalf("leased %v and served %d reads", got, reads.count.Load())
+	}
+
+	// The handle API, and QuantizedTensorFromLeased.
+	v, err = probe.InvokeLeased(ctx, "NegateAndDouble", large)
+	must(t, err)
+	leased, ok := v.(*data.LeasedRecord)
+	if !ok || leased.Definition.ID != data.QuantizedTensorTypeDefID {
+		t.Fatalf("the handle API answered %#v", v)
+	}
+	handle, ok := leased.Values[4].(*TensorLease[int8])
+	if !ok || handle.Head().String() != "Tensor<Int8>[64,64]" {
+		t.Fatalf("Values is %#v", leased.Values[4])
+	}
+	loaded, err := data.QuantizedTensorFromLeased(ctx, leased)
+	must(t, err)
+	sameRecord(t, "the record from its leases", loaded, requantize(large))
+	handle.Release()
+
+	// A record that breaks a rule: refused here before anything is sent, and by the node on
+	// receipt with the same message when it is sent unchecked, inline or leased.
+	const message = "QuantizedTensor `Width` must be 0 without a packing, not 3."
+	broken := func(values data.AnyTensor) *data.QuantizedTensor {
+		return &data.QuantizedTensor{Scale: data.MustTensor([]int{}, []float32{1}), Values: values, Width: 3}
+	}
+	inline := broken(data.MustTensor([]int{3}, []int8{1, 2, 3}))
+	var refused *data.QuantizedTensorError
+	if _, err := probe.Invoke(ctx, "NegateAndDouble", inline); !errors.As(err, &refused) || err.Error() != message {
+		t.Fatalf("the proxy sent the argument: %v", err)
+	}
+	target := []any{probe.InstanceID(), uint16(negateDef.Index)}
+	_, err = c.sendCall(ctx, packet.InvokeFunction, target, []any{inline}, CallOptions{}, false)
+	quantizedRefusalOf(t, "the node took the inline argument", err, message)
+	before := reads.count.Load()
+	_, err = c.sendCall(ctx, packet.InvokeFunction, target, []any{broken(data.MustTensor([]int{64, 64}, make([]int8, 64*64)))}, CallOptions{}, false)
+	quantizedRefusalOf(t, "the node took the leased argument", err, message)
+	if reads.count.Load() != before {
+		t.Fatal("the node read the values of a record it refused from their head")
+	}
+
+	// A result that breaks rule 3 is answered as an execution error by the node.
+	_, err = probe.Invoke(ctx, "Broken")
+	quantizedRefusalOf(t, "Broken", err, "QuantizedTensor `Scale` must not be null.")
+	noLeasesLeft(t, c)
+}
+
+// DotnetQuantized is what interop/QuantizedClient.cs uses at sys/quantized.
+type DotnetQuantized struct {
+	resource.Base
+	Small   resource.Property[*data.Tensor[data.Float8E4M3]]
+	Wide    resource.Property[*data.Tensor[data.Float8E5M2]]
+	Weights resource.Property[*data.QuantizedTensor]
+}
+
+func (*DotnetQuantized) FunctionNames() map[string]string {
+	return map[string]string{"NegateAndDouble": "negateAndDouble", "Broken": "broken"}
+}
+
+// NegateAndDouble negates every FP8 element of the values and doubles the scale.
+func (*DotnetQuantized) NegateAndDouble(x *data.QuantizedTensor) *data.QuantizedTensor {
+	return requantize(x)
+}
+
+// Broken returns a record that breaks rule 3: the node refuses to send it.
+func (*DotnetQuantized) Broken() *data.QuantizedTensor {
+	return &data.QuantizedTensor{Values: data.MustTensor([]int{2}, []int8{1, 2})}
+}
+
+func TestEsiurDotnetClientExchangesQuantizedTensorsWithAGoNode(t *testing.T) {
+	dll := dotnetInterop(t)
+	node := host(t, ServerConfig{InlineTensorLimit: 1024})
+	q := &DotnetQuantized{}
+	// 1, -2, 448, NaN, the smallest subnormal and -0.
+	q.Small.Init(data.MustTensor([]int{6}, []data.Float8E4M3{0x38, 0xC0, 0x7E, 0x7F, 0x01, 0x80}))
+	// 1, -2, 57344, +Infinity, NaN and the smallest subnormal.
+	q.Wide.Init(data.MustTensor([]int{6}, []data.Float8E5M2{0x3C, 0xC0, 0x7B, 0x7C, 0x7E, 0x01}))
+	q.Weights.Init(&data.QuantizedTensor{Axis: axis(0), Scale: data.MustTensor([]int{2}, []float32{0.5, 0.25}),
+		Values: data.MustTensor([]int{2, 3}, []int8{1, -2, 3, -4, 5, -6})})
+	must(t, node.warehouse.Put(context.Background(), "sys/quantized", q))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "dotnet", dll)
+	cmd.Env = append(os.Environ(), "ESIUR_INTEROP_CLIENT_ENDPOINT="+node.ws, "ESIUR_INTEROP_CLIENT_MODE=quantized")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the esiur-dotnet client failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	var printed []string
+	for _, line := range strings.Split(strings.ReplaceAll(stdout.String(), "\r", ""), "\n") {
+		if strings.HasPrefix(line, "ESIUR-DOTNET-QUANTIZED-") {
+			printed = append(printed, line)
+		}
+	}
+	want := []string{"ESIUR-DOTNET-QUANTIZED-PROPERTIES-OK", "ESIUR-DOTNET-QUANTIZED-FP8-OK",
+		"ESIUR-DOTNET-QUANTIZED-LEASED-OK", "ESIUR-DOTNET-QUANTIZED-OK"}
 	if !reflect.DeepEqual(printed, want) {
 		t.Fatalf("the client printed %v, want %v:\n%s", printed, want, stdout.String())
 	}

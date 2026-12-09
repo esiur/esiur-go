@@ -49,6 +49,46 @@
   as v0.2.0-rc.1: a node of this release answers a call request without `Leases` with
   `ParseError`, and an earlier preview answers a leased argument with `ParseError`, fails a
   `Leased` reply and answers `GetLeaseRegion` with `NotSupported`.
+- **`Float8E4M3` and `Float8E5M2` tensor elements** (`docs/tensor-quantized.md` of esiur-dotnet).
+  Two new element types, one byte each: TRU `0x1A` (`data.TruFloat8E4M3`) is OCP E4M3 (bias 7, no
+  infinities, largest finite 448) and `0x1B` (`data.TruFloat8E5M2`) is OCP E5M2.
+  `data.Float8E4M3` and `data.Float8E5M2` are the elements (named `uint8` types of bits) and
+  `data.T.F8E4M3` and `data.T.F8E5M2` the descriptors. `Float8E4M3FromFloat64(f, saturate)` and
+  `Float8E5M2FromFloat64` round to nearest even, once, from the `float64` itself; by default an
+  overflow or an infinity becomes NaN in E4M3 and an infinity in E5M2, and `saturate` clamps to the
+  largest finite value. `Float8E4M3From(float32)` uses the default rule, and `.Float32()` widens
+  exactly. The bits travel unchanged and are never converted to another element type. Like
+  `Float16` and `BFloat16` they are valid only as tensor elements (`TruIdentifier.IsTensorOnly`).
+  An element type the tensor code does not list is now reported instead of being taken as
+  `Float16`.
+- **The well-known record `Esiur.QuantizedTensor`.** TypeDef ids `0xFFFFFFFFFFFFFF00` to
+  `0xFFFFFFFFFFFFFFFF` are reserved for definitions built into every library
+  (`data.IsWellKnownTypeDefID`, `data.WellKnownByID`); `data.QuantizedTensor` is
+  `0xFFFFFFFFFFFFFF01`, a record of the quantized values and their parameters with the fields
+  `Axis *uint8`, `BlockSize uint32`, `Packing uint8` (`QuantizedPackingInt4`, `UInt4`,
+  `Float4E2M1`), `Scale *Tensor[float32]`, `Values AnyTensor`, `Width uint32` and `ZeroPoint
+  AnyTensor`. It covers per-tensor, per-axis and blocked quantization and 4-bit values packed two
+  to a byte. `data.T.QuantizedTensor` declares a member of it, and `TruOf` maps `QuantizedTensor`
+  and `*QuantizedTensor` (nullable) to it. It is the first record this library decodes from a .NET
+  or esiur-ts peer: the definition is built in, so a connection with no registry composes, decodes
+  and leases it. It is written as `LocalType64`, is never fetched, and `TypeDefById` answers it
+  with a fixed `TypeDefInfo`; the node now reads the id of that request as a `uint64`. A
+  definition a peer sends for an id in the range is refused, and so are `RemoteType64` with such
+  an id and an id with no built-in definition. `Add` and `RegisterRecord` refuse an id in the
+  range and the name `Esiur.QuantizedTensor`.
+- **Validation at the member boundary.** `(*QuantizedTensor).Validate` checks the shapes and
+  element types of the fields, never the elements, and returns a `*data.QuantizedTensorError`
+  (which unwraps to a `TensorDeclarationError`) with the rule's message; `data.ValidateQuantized`
+  checks any value. It runs on a top-level record when a property is set, an event is emitted or a
+  call is made, before anything is sent; a return value that fails is answered Execution
+  `RuntimeException`. On receipt an argument or a written property is answered the same, a reply
+  fails locally and releases its leases, an attach fails, and a `PropertyModified` or an event is
+  dropped. Leased fields are checked from their heads before any load. `Dequantize` gives the
+  `*Tensor[float32]` in one evaluation order (binary64, rounded once), and
+  `data.QuantizedTensorFromLeased(ctx, record)` makes a `*data.LeasedRecord` taken under the
+  handle API whole.
+- **Breaking for previews.** An earlier preview such as v0.2.0-rc.1 rejects a tensor of `0x1A` or
+  `0x1B` and cannot decode TypeDef `0xFFFFFFFFFFFFFF01`.
 
 ## v0.2.0-rc.1
 

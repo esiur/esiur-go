@@ -125,6 +125,12 @@ func (c *Connection) StaticCallLeased(ctx context.Context, typeID uint64, index 
 // registered before the request is sent and end with the call, after the returns to owner of its
 // ending reply are resolved. A ctx that ends while the call is pending gives it up.
 func (c *Connection) call(ctx context.Context, action uint8, target []any, args any, options CallOptions) (any, error) {
+	return c.sendCall(ctx, action, target, args, options, true)
+}
+
+// sendCall is call; with check false, a QuantizedTensor argument is sent unchecked, as a peer
+// that does not check it would send it.
+func (c *Connection) sendCall(ctx context.Context, action uint8, target []any, args any, options CallOptions, check bool) (any, error) {
 	if !c.IsConnected() {
 		return nil, core.ManagementError(core.HostNotReachable, "Connection is not available.")
 	}
@@ -147,6 +153,14 @@ func (c *Connection) call(ctx context.Context, action uint8, target []any, args 
 	default:
 		return nil, core.ManagementError(core.ParseError,
 			"The arguments of a call are a []any, or a map[uint8]any of argument index to value; got %T.", args)
+	}
+
+	// A QuantizedTensor argument that breaks the rules of its own fails the call here, before
+	// anything is leased or sent (docs/tensor-quantized.md, "Validation").
+	if check {
+		if err := validateQuantizedValues(values); err != nil {
+			return nil, err
+		}
 	}
 
 	state := &callState{options: options, ctx: ctx}
@@ -563,6 +577,31 @@ func (c *Connection) refuseHead(place string, declared data.Tru, head *data.Tens
 	return nil
 }
 
+// ---- QuantizedTensor ------------------------------------------------------------------------
+
+// quantizedRefusal is the error of a QuantizedTensor that breaks the rules of its own where it
+// meets a member (docs/tensor-quantized.md, "Validation"): Execution RuntimeException with the
+// rule's message, the *data.QuantizedTensorError as its cause.
+func quantizedRefusal(err error) *core.Error {
+	var e *core.Error
+	if errors.As(err, &e) {
+		return e
+	}
+	return &core.Error{Type: core.Exception, Code: core.RuntimeException, Message: err.Error(), Cause: err}
+}
+
+// validateQuantizedValues checks each value that is a QuantizedTensor at the top level: an
+// argument, never a record nested inside one. The first that fails is the error, as
+// quantizedRefusal makes it.
+func validateQuantizedValues(values []any) *core.Error {
+	for _, value := range values {
+		if err := data.ValidateQuantized(value); err != nil {
+			return quantizedRefusal(err)
+		}
+	}
+	return nil
+}
+
 // ---- the caller's reply -------------------------------------------------------------------
 
 // receiveLeased takes a Leased reply (docs/tensor-arguments.md, "Reply: Leased", "Caller", steps
@@ -664,7 +703,22 @@ func (c *Connection) receiveLeased(p *pending, tdu *data.ParsedTdu, streamed boo
 		return
 	}
 
+	// A QuantizedTensor result is checked by the rules of its own from its heads' descriptors,
+	// before anything is read; one that fails releases the result's leases
+	// (docs/tensor-quantized.md, "Heads and leases").
+	checkRecord := func() bool {
+		if err := data.ValidateQuantized(read.Value); err != nil {
+			c.leases.releaseHandles(handles)
+			c.settle(p, nil, quantizedRefusal(err))
+			return false
+		}
+		return true
+	}
+
 	if state.options.Leased {
+		if !checkRecord() {
+			return
+		}
 		value, err := c.replaceLeaseRefs(read.Value, values, true)
 		if err != nil {
 			c.leases.releaseHandles(handles)
@@ -693,6 +747,11 @@ func (c *Connection) receiveLeased(p *pending, tdu *data.ParsedTdu, streamed boo
 			c.settle(p, nil, refused)
 			return
 		}
+	}
+	// Then the record's own rules, as the node runs its step 3 before its step 4; then
+	// MaximumResultLoad, in the load below.
+	if !checkRecord() {
+		return
 	}
 
 	if state.abandoned() {
@@ -813,6 +872,13 @@ func (h *hostedSession) bindCall(ctx context.Context, callbackID uint32, functio
 			releaseNamed()
 			return answer(refused)
 		}
+	}
+	// A QuantizedTensor argument is checked by the rules of its own, a field that is a head by its
+	// descriptor, so a record that fails loads nothing (docs/tensor-quantized.md, "Heads and
+	// leases").
+	if err := validateQuantizedValues(read.Arguments); err != nil {
+		releaseNamed()
+		return answer(err)
 	}
 
 	type argumentHandle struct {

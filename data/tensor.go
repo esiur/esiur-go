@@ -32,6 +32,7 @@ const (
 var tensorElementSizes = map[TruIdentifier]int{
 	TruBool: 1, TruUInt8: 1, TruInt8: 1, TruUInt16: 2, TruInt16: 2, TruUInt32: 4, TruInt32: 4,
 	TruFloat32: 4, TruUInt64: 8, TruInt64: 8, TruFloat64: 8, TruFloat16: 2, TruBFloat16: 2,
+	TruFloat8E4M3: 1, TruFloat8E5M2: 1,
 }
 
 // TensorElementSize is the number of bytes of one element of a tensor element type, or 0 when
@@ -430,9 +431,130 @@ func BFloat16FromFloat64(f float64) BFloat16 {
 	return BFloat16From(single)
 }
 
+// Float8E4M3 is the E4M3 number of the OCP 8-bit floating point specification (PyTorch and
+// ml_dtypes float8_e4m3fn), kept as its 8 bits: 1 sign bit, 4 exponent bits with bias 7 and 3
+// fraction bits. It has no infinities; S.1111.111 is its only NaN, and its largest finite value
+// is 448. It exists only as a tensor element type; arithmetic is done on its Float32 value.
+type Float8E4M3 uint8
+
+// Float32 is the exact value of f: exponent 0 is the subnormal m × 2^-9, exponents 1 to 15 are
+// (1 + m/8) × 2^(e-7), and S.1111.111 is the quiet NaN of float32 with the sign S.
+func (f Float8E4M3) Float32() float32 {
+	sign := uint32(f&0x80) << 24
+	exponent := int(f>>3) & 0xF
+	fraction := float64(f & 0x7)
+	if exponent == 0xF && f&0x7 == 0x7 {
+		return math.Float32frombits(sign | 0x7FC00000)
+	}
+	var magnitude float64
+	if exponent == 0 {
+		magnitude = math.Ldexp(fraction, -9)
+	} else {
+		magnitude = math.Ldexp(8+fraction, exponent-10)
+	}
+	return math.Float32frombits(sign | math.Float32bits(float32(magnitude)))
+}
+
+// Float8E4M3From narrows f to the nearest E4M3 number by the default rule of
+// Float8E4M3FromFloat64: an overflow is NaN. A float32 widens to a float64 exactly, so it rounds
+// once; for saturation, call Float8E4M3FromFloat64(float64(f), true).
+func Float8E4M3From(f float32) Float8E4M3 { return Float8E4M3FromFloat64(float64(f), false) }
+
+// Float8E4M3FromFloat64 narrows f to the nearest E4M3 number, ties to even, once: from the
+// float64 directly, never through a float32 or a float16, which would round twice
+// (docs/tensor-quantized.md, "Narrowing").
+//
+// A magnitude above 464, and an infinity, overflows: to the NaN of its sign (0x7F, 0xFF) by
+// default, the OCP non-saturating mode; to ±448 (0x7E, 0xFE) with saturate. 464 itself rounds to
+// 448. A magnitude of 2^-10 or below is a zero of its sign. A NaN is the NaN of its sign, whatever
+// its payload and with or without saturate.
+func Float8E4M3FromFloat64(f float64, saturate bool) Float8E4M3 {
+	sign := Float8E4M3(math.Float64bits(f)>>56) & 0x80
+	if math.IsNaN(f) {
+		return sign | 0x7F
+	}
+	magnitude := math.Abs(f)
+	switch {
+	case magnitude == 0:
+		return sign
+	case magnitude > 464:
+		if saturate {
+			return sign | 0x7E
+		}
+		return sign | 0x7F
+	case magnitude < 0x1p-6:
+		// A count of 2^-9 units; one that rounds up to 8 is the smallest normal number, which is
+		// the same bits.
+		return sign | Float8E4M3(math.RoundToEven(magnitude*512))
+	}
+	// A normal number: scaling by a power of two is exact, and the significand lands in [8, 16].
+	_, exponent := math.Frexp(magnitude)
+	exponent--
+	significand := int(math.RoundToEven(math.Ldexp(magnitude, 3-exponent)))
+	if significand == 16 {
+		significand = 8
+		exponent++
+	}
+	return sign | Float8E4M3((exponent+7)<<3) | Float8E4M3(significand-8)
+}
+
+// Float8E5M2 is the E5M2 number of the OCP 8-bit floating point specification (PyTorch and
+// ml_dtypes float8_e5m2), kept as its 8 bits: the upper byte of an IEEE 754 binary16, with 1 sign
+// bit, 5 exponent bits with bias 15 and 2 fraction bits. Its largest finite value is 57344. It
+// exists only as a tensor element type; arithmetic is done on its Float32 value.
+type Float8E5M2 uint8
+
+// Float32 is the exact value of f: the value of the binary16 whose upper byte it is. A NaN keeps
+// its sign and payload, as Float16.Float32 keeps them.
+func (f Float8E5M2) Float32() float32 { return Float16(uint16(f) << 8).Float32() }
+
+// Float8E5M2From narrows f to the nearest E5M2 number by the default rule of
+// Float8E5M2FromFloat64: an overflow is an infinity. A float32 widens to a float64 exactly, so it
+// rounds once; for saturation, call Float8E5M2FromFloat64(float64(f), true).
+func Float8E5M2From(f float32) Float8E5M2 { return Float8E5M2FromFloat64(float64(f), false) }
+
+// Float8E5M2FromFloat64 narrows f to the nearest E5M2 number, ties to even, once: from the
+// float64 directly, never through a float32 or a float16, which would round twice
+// (docs/tensor-quantized.md, "Narrowing").
+//
+// A magnitude of 61440 or more (halfway between 57344 and 2^16) overflows: to the infinity of its
+// sign (0x7C, 0xFC) by default; to ±57344 (0x7B, 0xFB) with saturate, which also clamps an
+// infinity. A magnitude of 2^-17 or below is a zero of its sign. A NaN is the quiet NaN of its
+// sign (0x7E, 0xFE), whatever its payload and with or without saturate.
+func Float8E5M2FromFloat64(f float64, saturate bool) Float8E5M2 {
+	sign := Float8E5M2(math.Float64bits(f)>>56) & 0x80
+	if math.IsNaN(f) {
+		return sign | 0x7E
+	}
+	magnitude := math.Abs(f)
+	switch {
+	case magnitude == 0:
+		return sign
+	case magnitude >= 61440:
+		if saturate {
+			return sign | 0x7B
+		}
+		return sign | 0x7C
+	case magnitude < 0x1p-14:
+		// A count of 2^-16 units; one that rounds up to 4 is the smallest normal number, which is
+		// the same bits.
+		return sign | Float8E5M2(math.RoundToEven(magnitude*65536))
+	}
+	// A normal number: scaling by a power of two is exact, and the significand lands in [4, 8].
+	_, exponent := math.Frexp(magnitude)
+	exponent--
+	significand := int(math.RoundToEven(math.Ldexp(magnitude, 2-exponent)))
+	if significand == 8 {
+		significand = 4
+		exponent++
+	}
+	return sign | Float8E5M2((exponent+15)<<2) | Float8E5M2(significand-4)
+}
+
 // TensorElement is the Go types of a tensor's elements, one for each element type.
 type TensorElement interface {
-	bool | uint8 | int8 | uint16 | int16 | uint32 | int32 | float32 | uint64 | int64 | float64 | Float16 | BFloat16
+	bool | uint8 | int8 | uint16 | int16 | uint32 | int32 | float32 | uint64 | int64 | float64 | Float16 | BFloat16 |
+		Float8E4M3 | Float8E5M2
 }
 
 func elementOf[E TensorElement]() TruIdentifier {
@@ -460,10 +582,18 @@ func elementOf[E TensorElement]() TruIdentifier {
 		return TruInt64
 	case float64:
 		return TruFloat64
+	case Float16:
+		return TruFloat16
 	case BFloat16:
 		return TruBFloat16
+	case Float8E4M3:
+		return TruFloat8E4M3
+	case Float8E5M2:
+		return TruFloat8E5M2
 	}
-	return TruFloat16
+	// The union makes this unreachable; a type added to it without a case is reported here,
+	// never taken for another element type.
+	panic(fmt.Sprintf("esiur: %T has no tensor element type", zero))
 }
 
 // Tensor is a block of numbers: a shape, and the elements in row-major order. Shape has the
@@ -631,6 +761,18 @@ func (t *Tensor[E]) Bytes() []byte {
 		return out
 	case []uint8:
 		return append([]byte{}, d...)
+	case []Float8E4M3:
+		out := make([]byte, len(d))
+		for i, v := range d {
+			out[i] = byte(v)
+		}
+		return out
+	case []Float8E5M2:
+		out := make([]byte, len(d))
+		for i, v := range d {
+			out[i] = byte(v)
+		}
+		return out
 	case []int8:
 		out := make([]byte, len(d))
 		for i, v := range d {
@@ -701,6 +843,18 @@ func decodeTensor(element TruIdentifier, shape []int, b []byte) AnyTensor {
 		return &Tensor[bool]{shape, d}
 	case TruUInt8:
 		return &Tensor[uint8]{shape, append([]byte{}, b...)}
+	case TruFloat8E4M3:
+		d := make([]Float8E4M3, len(b))
+		for i, v := range b {
+			d[i] = Float8E4M3(v)
+		}
+		return &Tensor[Float8E4M3]{shape, d}
+	case TruFloat8E5M2:
+		d := make([]Float8E5M2, len(b))
+		for i, v := range b {
+			d[i] = Float8E5M2(v)
+		}
+		return &Tensor[Float8E5M2]{shape, d}
 	case TruInt8:
 		d := make([]int8, len(b))
 		for i, v := range b {
@@ -988,7 +1142,9 @@ var tensorGoTypes = map[TruIdentifier]reflect.Type{
 	TruInt32: reflect.TypeOf((*Tensor[int32])(nil)), TruFloat32: reflect.TypeOf((*Tensor[float32])(nil)),
 	TruUInt64: reflect.TypeOf((*Tensor[uint64])(nil)), TruInt64: reflect.TypeOf((*Tensor[int64])(nil)),
 	TruFloat64: reflect.TypeOf((*Tensor[float64])(nil)), TruFloat16: reflect.TypeOf((*Tensor[Float16])(nil)),
-	TruBFloat16: reflect.TypeOf((*Tensor[BFloat16])(nil)),
+	TruBFloat16:   reflect.TypeOf((*Tensor[BFloat16])(nil)),
+	TruFloat8E4M3: reflect.TypeOf((*Tensor[Float8E4M3])(nil)),
+	TruFloat8E5M2: reflect.TypeOf((*Tensor[Float8E5M2])(nil)),
 }
 
 // TensorElementOf is the element type of a Go tensor type (*Tensor[float32] is Float32); false

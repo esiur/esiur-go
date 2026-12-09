@@ -24,6 +24,8 @@ var (
 	typeString      = reflect.TypeOf("")
 	typeResourceID  = reflect.TypeOf(ResourceID{})
 	typeIndexed     = reflect.TypeOf((*IndexedStructure)(nil)).Elem()
+
+	typeQuantizedTensor = reflect.TypeOf(QuantizedTensor{})
 )
 
 // resourceInterfaces are the interface types that mark a Go type as a resource; the resource
@@ -448,7 +450,8 @@ func GoTypeOf(tru Tru, types *TypeRegistry) reflect.Type {
 	case TensorType:
 		return tensorGoTypes[tt.Element]
 	case TruTypeDef:
-		if types != nil && !tt.Remote {
+		if !tt.Remote {
+			// A well-known definition is found without a registry.
 			if def, ok := types.ByID(tt.TypeID); ok && def.GoType != nil {
 				return def.GoType
 			}
@@ -462,6 +465,13 @@ func GoTypeOf(tru Tru, types *TypeRegistry) reflect.Type {
 func TruOf(t reflect.Type, types *TypeRegistry) Tru {
 	if t == nil {
 		return T.Void
+	}
+	// The well-known record, with or without a registry.
+	switch t {
+	case typeQuantizedTensor:
+		return T.QuantizedTensor
+	case reflect.PointerTo(typeQuantizedTensor):
+		return T.Nullable(T.QuantizedTensor)
 	}
 	if types != nil {
 		if def, ok := types.ByGoType(t); ok {
