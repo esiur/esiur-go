@@ -124,6 +124,19 @@
   and taken as `*ep.RaggedLease[E]` by the handle API. A ragged value is refused as the `Value` of
   a region with `ParseError`. Part of the protocol version 2 baseline: a peer from an earlier
   preview rejects it.
+- **Call deadlines** (`docs/call-deadline.md` of esiur-dotnet). `InvokeFunction`, `StaticCall` and
+  `ProcedureCall` may end in a new item, `Deadline`: the milliseconds left when the request was
+  composed. **Behaviour change: the deadline of a call's `ctx` is now sent**, with no further
+  option, so a node no longer runs a call whose caller has stopped waiting; a `ctx` that has ended
+  sends nothing. The caller sees `ctx.Err()` as before; if the node's answer comes just before the
+  `ctx` ends, the error is a `*core.Error` of the new code `core.DeadlineExceeded` (50) for which
+  `errors.Is(err, context.DeadlineExceeded)` holds. A deadline of more than 2147483647 ms is not
+  sent, and no other request sends one. A node counts the time from the arrival of the request and
+  answers `DeadlineExceeded` once it has passed: a call that waits or loads its arguments past it
+  is not run, the `ctx` of a running function ends with `context.DeadlineExceeded` and the reads of
+  its leased arguments fail, and its late result is dropped. The `ctx` of a call with a deadline is
+  also cancelled once its function has returned, so work a function leaves behind must not depend
+  on it. A `Deadline` that is no integer from 0 to 2147483647 is answered `ParseError`.
 
 ## v0.2.0-rc.1
 

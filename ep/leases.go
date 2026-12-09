@@ -182,6 +182,9 @@ type heldRecord struct {
 	// handle parameter is given for an inline argument or for its own lease returned to it. It is
 	// loaded from the start, is in no table and reads nothing.
 	local bool
+	// stopped is set at the deadline of the call the lease is an argument of: what is loaded stays
+	// readable and nothing more is read.
+	stopped bool
 }
 
 // leaseTransfer is the reading of one box of a lease into one buffer, in chunks.
@@ -1222,8 +1225,32 @@ func (t *leaseTables) refusalLocked(record *heldRecord) error {
 		return transferFailed("Lease %d was released.", record.id)
 	case record.state == heldEnded:
 		return transferFailed("Lease %d ended (%s).", record.id, codeName(record.endCode))
+	case record.stopped:
+		return readStopped(record)
 	}
 	return nil
+}
+
+// readStopped is the error of a read of a lease whose call has ended at its deadline.
+func readStopped(record *heldRecord) *core.Error {
+	return transferFailed("A read of lease %d was stopped: the call has ended.", record.id)
+}
+
+// stopReads stops the reads of the argument handles of a call at its deadline, without ending the
+// leases: what they have loaded stays readable until the function returns (docs/call-deadline.md,
+// "Node", steps 3 and 5).
+func (t *leaseTables) stopReads(handles []AnyTensorLease) {
+	t.locked(func() {
+		for _, handle := range handles {
+			record := handle.held()
+			if record.owner != t {
+				continue
+			}
+			record.stopped = true
+			t.failTransfersLocked(record, readStopped(record))
+		}
+	})
+	t.pump()
 }
 
 // ---- holder: reading ----------------------------------------------------------------------------

@@ -75,6 +75,9 @@ const (
 	// TransferFailed is a leased value that could not be read: a read failed, the lease ended,
 	// a wrong age, an unknown return-to-owner id.
 	TransferFailed
+	// DeadlineExceeded is a call whose deadline passed (docs/call-deadline.md). It does not say
+	// whether the function ran.
+	DeadlineExceeded
 )
 
 var codeNames = [...]string{
@@ -89,7 +92,7 @@ var codeNames = [...]string{
 	"AlreadyUnsubscribed", "NotSubscribable", "ParseError", "Timeout", "NotSupported",
 	"NotImplemented", "NotAllowed", "RateLimitExceeded", "ParserLimitExceeded",
 	"AttachmentLimitExceeded", "AlreadyAttached", "ConnectionLimitExceeded", "CursorExpired",
-	"RevisionConflict", "LeaseNotFound", "TransferFailed",
+	"RevisionConflict", "LeaseNotFound", "TransferFailed", "DeadlineExceeded",
 }
 
 func (c ExceptionCode) String() string {

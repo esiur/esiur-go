@@ -110,6 +110,10 @@ var LeaseErrors = struct {
 	LeasesCount func(ids, heads int) string
 	// NoHead: a Leased reply whose value has no head.
 	NoHead string
+	// Deadline: the Deadline of a call request is no integer in its range.
+	Deadline string
+	// DeadlineExceeded: a call whose deadline passed, by the Deadline its request carried.
+	DeadlineExceeded func(milliseconds uint32) string
 	// CallItems: a request with fewer items than a call has.
 	CallItems func(items, needed int) string
 	// NotAList: the value of a call request or a Leased reply that is not a list.
@@ -134,7 +138,11 @@ var LeaseErrors = struct {
 	LeasesCount: func(ids, heads int) string {
 		return fmt.Sprintf("Leases names %d %s for %d %s.", ids, plural(ids, "id", "ids"), heads, plural(heads, "head", "heads"))
 	},
-	NoHead: "A Leased reply holds no head; a result without one is Completed.",
+	NoHead:   "A Leased reply holds no head; a result without one is Completed.",
+	Deadline: "The deadline must be an integer from 0 to 2147483647.",
+	DeadlineExceeded: func(milliseconds uint32) string {
+		return fmt.Sprintf("The deadline of %d ms passed.", milliseconds)
+	},
 	CallItems: func(items, needed int) string {
 		return fmt.Sprintf("A call request has %d items; this one has %d.", needed, items)
 	},
@@ -194,6 +202,9 @@ type CallRequestRead struct {
 	// Leases are the leased values in the order of their heads in the bytes; Leases[i].LeaseID
 	// is the i-th id of the Leases item.
 	Leases []*LeaseRef
+	// Deadline is the milliseconds from the arrival of the request; nil for none
+	// (docs/call-deadline.md).
+	Deadline *uint32
 }
 
 // Positional is the arguments by position: Arguments in the list form, and in the indexed form
@@ -410,6 +421,46 @@ func (p *Parser) leasedItems(data []byte, start, ends int, read func(current, pr
 	return values, nil
 }
 
+// MaximumCallDeadline is the largest Deadline of a call request, in milliseconds
+// (docs/call-deadline.md, "Wire").
+const MaximumCallDeadline = 1<<31 - 1
+
+// readDeadline is the value of a Deadline item: nil for Null, and an integer of any width in
+// range, never a float of its value.
+func (p *Parser) readDeadline(item *ParsedTdu) (*uint32, error) {
+	refused := &CallValueError{LeaseErrors.Deadline}
+	switch item.Identifier {
+	case IDNull:
+		return nil, nil
+	case IDUInt8, IDInt8, IDUInt16, IDInt16, IDUInt32, IDInt32, IDUInt64, IDInt64, IDUInt128, IDInt128:
+	default:
+		return nil, refused
+	}
+	value, err := p.decode(item, 1)
+	if err != nil {
+		return nil, err
+	}
+	// A negative Int128 has its sign in Hi.
+	switch wide := value.(type) {
+	case UInt128:
+		if wide.Hi != 0 {
+			return nil, refused
+		}
+		value = wide.Lo
+	case Int128:
+		if wide.Hi != 0 {
+			return nil, refused
+		}
+		value = wide.Lo
+	}
+	milliseconds, ok := asUint(value)
+	if !ok || milliseconds > MaximumCallDeadline {
+		return nil, refused
+	}
+	deadline := uint32(milliseconds)
+	return &deadline, nil
+}
+
 // readArguments reads Arguments: a positional List or a TypedMap<UInt8, Dynamic>, heads in
 // positions 5 and 6.
 func (p *Parser) readArguments(item *ParsedTdu, counter *headCounter, read *CallRequestRead) error {
@@ -483,7 +534,8 @@ func (p *Parser) readArguments(item *ParsedTdu, counter *headCounter, read *Call
 }
 
 // ParseCallValue reads the value of a call request (docs/tensor-arguments.md, "Call requests"):
-// the list [target..., Arguments, Leases] at offset, items after Leases ignored. Arguments is the
+// the list [target..., Arguments, Leases] at offset, then optionally Deadline
+// (docs/call-deadline.md, "Wire"), items after it ignored. Arguments is the
 // positional List or the TypedMap<UInt8, Dynamic>; each argument may be a head, and so may each
 // field of a Record or element of a Tuple that is an argument, nothing deeper. Every head
 // becomes a *LeaseRef with the id Leases names for it in byte order.
@@ -494,6 +546,13 @@ func (p *Parser) readArguments(item *ParsedTdu, counter *headCounter, read *Call
 // none may be among them) is the parser's error. Both are parse errors (ErrParse); an inline
 // value above this side's limits is a limit error (ErrLimit).
 func (p *Parser) ParseCallValue(data []byte, offset, targetCount int, senderParity uint32) (*CallRequestRead, error) {
+	return p.ParseCallRequest(data, offset, targetCount, senderParity, nil)
+}
+
+// ParseCallRequest is ParseCallValue that calls onDeadline, unless it is nil, with the Deadline of
+// a request that has one, before the arguments are read: reading them may take long, and that time
+// counts (docs/call-deadline.md, "Node").
+func (p *Parser) ParseCallRequest(data []byte, offset, targetCount int, senderParity uint32, onDeadline func(milliseconds uint32)) (*CallRequestRead, error) {
 	items, err := p.listItems(data, offset)
 	if err != nil {
 		return nil, err
@@ -510,6 +569,14 @@ func (p *Parser) ParseCallValue(data []byte, offset, targetCount int, senderPari
 	counter := &headCounter{ids: ids, senderParity: senderParity}
 
 	read := &CallRequestRead{Target: make([]any, 0, targetCount)}
+	if len(items) > targetCount+2 {
+		if read.Deadline, err = p.readDeadline(items[targetCount+2]); err != nil {
+			return nil, err
+		}
+		if read.Deadline != nil && onDeadline != nil {
+			onDeadline(*read.Deadline)
+		}
+	}
 	for i := 0; i < targetCount; i++ {
 		current := items[i]
 		if current.Identifier == IDTypeContinuation && i > 0 {
@@ -708,8 +775,17 @@ func (c *Composer) arguments(args any) *ctdu {
 //
 // It returns the value and the lease ids of its heads in byte order (none without heads).
 func (c *Composer) ComposeCallRequest(target []any, args any, senderParity uint32) (value []byte, leases []uint32, err error) {
+	return c.ComposeCallRequestWithin(target, args, senderParity, nil)
+}
+
+// ComposeCallRequestWithin is ComposeCallRequest of a call with a deadline, the milliseconds left,
+// as the last item (docs/call-deadline.md, "Wire"); nil leaves it out.
+func (c *Composer) ComposeCallRequestWithin(target []any, args any, senderParity uint32, deadline *uint32) (value []byte, leases []uint32, err error) {
+	if deadline != nil && *deadline > MaximumCallDeadline {
+		return nil, nil, &CallValueError{LeaseErrors.Deadline}
+	}
 	defer recoverCompose(&err)
-	items := make([]*ctdu, 0, len(target)+2)
+	items := make([]*ctdu, 0, len(target)+3)
 	for _, item := range target {
 		items = append(items, c.tdu(item, 1))
 	}
@@ -719,6 +795,9 @@ func (c *Composer) ComposeCallRequest(target []any, args any, senderParity uint3
 	leases = scoped.leases.ids
 	checkComposedIDs(leases, senderParity)
 	items = append(items, c.leasesItem(leases))
+	if deadline != nil {
+		items = append(items, c.tdu(*deadline, 1))
+	}
 	return c.make(IDList, joinItems(items, nil), nil).composed, leases, nil
 }
 

@@ -885,7 +885,7 @@ func TestTheQuantizedLeaseEntriesOfTheFixtureAgainstALiveConnection(t *testing.T
 			c.mu.Lock()
 			c.callbackCounter = 4
 			c.mu.Unlock()
-			call := async(func() (any, error) { return c.Invoke(timeout(t), 7, 0, record) })
+			call := async(func() (any, error) { return c.Invoke(untimed(t), 7, 0, record) })
 			if got := hex.EncodeToString(peer.next()); got != calls[name] {
 				t.Fatalf("the caller sent\n%s, want\n%s", got, calls[name])
 			}

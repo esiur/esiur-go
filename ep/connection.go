@@ -110,6 +110,7 @@ type Connection struct {
 	attached        map[uint32]*RemoteResource
 	needed          map[uint32]*RemoteResource
 	attaching       map[uint32]*attachCall
+	detaching       map[uint32]*detachCall
 	typedefs        map[uint64]*resource.TypeDef
 	notifyTail      chan struct{}
 	onClose         []func(*Connection)
@@ -177,6 +178,37 @@ type attachCall struct {
 	err      error
 }
 
+// detachCall is a DetachResource in flight.
+type detachCall struct {
+	done chan struct{}
+	err  error
+}
+
+// seeThrough runs f, which brings this side and the peer in line with each other, to its end
+// whatever becomes of ctx: requests that were sent are waited for, and what their replies mean is
+// recorded. ctx bounds only the wait of the caller, who sees its error when it ends first. The
+// close of the connection ends the requests of f, and f with them.
+func seeThrough(ctx context.Context, f func(ctx context.Context) error) error {
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("esiur: a request panicked: %v", r)
+				err = core.NewError(core.Exception, core.RuntimeException, fmt.Sprint(r))
+			}
+			done <- err
+		}()
+		err = f(context.WithoutCancel(ctx))
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // NewConnection creates a connection; assign it a socket with Assign after starting a
 // handshake (or not, for a socket that needs none).
 func NewConnection(cfg Config) *Connection {
@@ -199,7 +231,7 @@ func NewConnection(cfg Config) *Connection {
 	c := &Connection{
 		registry: cfg.Registry, warehouse: cfg.Warehouse, parser: parser, cfg: cfg,
 		requests: map[uint32]*pending{}, attached: map[uint32]*RemoteResource{},
-		needed: map[uint32]*RemoteResource{}, attaching: map[uint32]*attachCall{},
+		needed: map[uint32]*RemoteResource{}, attaching: map[uint32]*attachCall{}, detaching: map[uint32]*detachCall{},
 		typedefs: map[uint64]*resource.TypeDef{}, localHeaders: map[uint8]any{},
 		remoteHeaders: map[uint8]any{}, variables: map[string]any{},
 		closed: make(chan struct{}), callbacks: newExecutor(),
@@ -790,7 +822,7 @@ func (c *Connection) RequestWith(ctx context.Context, action uint8, opts Request
 func (c *Connection) await(ctx context.Context, id uint32, p *pending) (any, error) {
 	select {
 	case r := <-p.done:
-		return r.value, r.err
+		return r.value, p.call.failure(r.err)
 	case <-ctx.Done():
 		if p.call != nil && !p.call.abandon() {
 			// The result was being handed over as the caller gave up: nobody takes it, so the

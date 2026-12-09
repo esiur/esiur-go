@@ -15,7 +15,9 @@
 // resource and goes on after a line on stdin, so the node can watch the leases of the calls; then
 // it prints {"phase":"quantized", ...} and ends after a line on stdin. With {ragged: true} it only
 // uses the ragged tensors of sys/corpus and sys/large-corpus (docs/tensor-ragged.md), prints
-// {"phase":"ragged", ...} and ends after a line on stdin.
+// {"phase":"ragged", ...} and ends after a line on stdin. With {deadlines: true} it only calls the
+// functions of sys/timed with deadlines (docs/call-deadline.md), prints {"phase":"deadlines", ...}
+// and ends after a line on stdin.
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -37,6 +39,7 @@ import { Tensor } from "${root}/src/data/Tensor.ts";
 import { QuantizedTensor } from "${root}/src/resource/QuantizedTensor.ts";
 import { TensorLease } from "${root}/src/protocol/EpConnectionLeases.ts";
 import { RaggedTensor } from "${root}/src/data/RaggedTensor.ts";
+import { u16, u32 } from "${root}/src/data/widths.ts";
 
 const options = ${JSON.stringify(options)};
 // This client hosts the server account (so it can check the server) and proves its own identity.
@@ -225,6 +228,43 @@ if (options.ragged) {
     report.rows = rowsOf(await large.getRows("tokens", 2, 2));
     const loaded = await large.loadTensor("tokens");
     report.loadedRows = loaded instanceof RaggedTensor ? loaded.rowCount : String(loaded);
+  } catch (e) {
+    report.error = message(e);
+  }
+  print(report);
+  await new Promise((resolve) => {
+    process.stdin.once("data", resolve);
+    process.stdin.once("end", resolve);
+    process.stdin.resume();
+  });
+  connection.close();
+  process.exit(0);
+}
+if (options.deadlines) {
+  // Calls with deadlines of a node hosting a Timed (docs/call-deadline.md): one report,
+  // {"phase":"deadlines", ...}, then the client waits for a line on stdin, connected, and ends.
+  const report = { phase: "deadlines" };
+  const failure = async (reply) => {
+    try { await reply; return "no error"; } catch (e) { return [e.type, e.code, message(e)]; }
+  };
+  try {
+    const timed = await connection.get("sys/timed");
+    const id = timed.ResourceInstanceId;
+    const index = (name) => timed.template.functions.find((f) => f.name === name).index;
+    const call = (name, args, deadline) => connection.invokeWith(id, index(name), args, { deadline });
+    // A request with a deadline this client keeps no clock for: the node's own answer.
+    const raw = (name, args, deadline) => connection.sendRequest(0, u32(id), u16(index(name)), args, null, deadline);
+    report.inTime = await call("wait", [1], 5000);
+    report.passed = await failure(call("wait", [10000], 300));
+    report.none = await failure(call("wait", [1], 0));
+    report.atTheNode = await failure(raw("wait", [10000], u32(150)));
+    report.onArrival = await failure(raw("wait", [1], u32(0)));
+    report.refused = await failure(raw("wait", [1], "250"));
+    // The deadline after the leases of the arguments.
+    connection.inlineTensorLimit = 1;
+    report.leased = await call("sum", [new Tensor(t.f32, [2, 3], new Float32Array([0, 1, 2, 3, 4, 5]))], 5000);
+    connection.inlineTensorLimit = 0;
+    report.after = await call("quick", []);
   } catch (e) {
     report.error = message(e);
   }

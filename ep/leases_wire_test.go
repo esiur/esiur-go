@@ -65,7 +65,7 @@ func (s *scriptedPeer) sentValue(action uint8) (uint32, []byte) {
 
 func TestACallCarriesItsArgumentsAndLeases(t *testing.T) {
 	peer, _ := scripted(t)
-	ctx := timeout(t)
+	ctx := untimed(t)
 	type answer struct {
 		value any
 		err   error

@@ -331,6 +331,11 @@ func (r *RemoteResource) OnEvent(ctx context.Context, name string, listener func
 	}
 	if err := r.reconcile(ctx, e.Index); err != nil {
 		remove()
+		if ctx.Err() != nil {
+			// The subscription may still be made: it is undone once it is, unless it is wanted
+			// again by then.
+			go func() { _ = r.reconcile(context.Background(), e.Index) }()
+		}
 		return nil, err
 	}
 	return func(ctx context.Context) error {
@@ -340,12 +345,17 @@ func (r *RemoteResource) OnEvent(ctx context.Context, name string, listener func
 }
 
 // reconcile brings the peer's subscription for event index in line with the listeners. The
-// peer rejects a redundant subscribe or unsubscribe, so the state is tracked here.
+// peer rejects a redundant subscribe or unsubscribe, so the state is tracked here, and kept true
+// when ctx ends while a request is in flight: ctx bounds only the wait.
 func (r *RemoteResource) reconcile(ctx context.Context, index int) error {
 	e := r.typeDef.EventAt(index)
 	if e == nil || !(resource.IsSubscribable(e) || resource.IsHistorical(e)) {
 		return nil
 	}
+	return seeThrough(ctx, func(ctx context.Context) error { return r.reconcileNow(ctx, index) })
+}
+
+func (r *RemoteResource) reconcileNow(ctx context.Context, index int) error {
 	r.mu.Lock()
 	lock := r.subscriptionLocks[index]
 	if lock == nil {
@@ -749,33 +759,56 @@ func (c *Connection) ResourceID(ctx context.Context, link string) (uint32, error
 }
 
 // Attach attaches to the peer's resource id: fetch its type and current property values, and
-// start receiving its notifications. Attaching again returns the same proxy.
+// start receiving its notifications. Attaching again returns the same proxy. Callers that attach
+// to it at the same time share one attach, so it is not bound to the ctx of any of them: ctx
+// bounds only the wait, and what it gave up on is attached all the same.
 func (c *Connection) Attach(ctx context.Context, id uint32) (*RemoteResource, error) {
 	c.mu.Lock()
-	if existing := c.attached[id]; existing != nil {
+	existing, detaching := c.attached[id], c.detaching[id]
+	if existing != nil && detaching == nil {
 		c.mu.Unlock()
 		return existing, nil
 	}
-	if call := c.attaching[id]; call != nil {
+	call := c.attaching[id]
+	if call == nil {
+		call = &attachCall{done: make(chan struct{})}
+		c.attaching[id] = call
+		go c.attachShared(context.WithoutCancel(ctx), id, call, detaching)
+	}
+	c.mu.Unlock()
+	select {
+	case <-call.done:
+		return call.resource, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// attachShared attaches to resource id for all who wait for call, once a detach from it that is
+// in flight has ended.
+func (c *Connection) attachShared(ctx context.Context, id uint32, call *attachCall, detaching *detachCall) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("esiur: the attach of resource %d panicked: %v", id, r)
+			call.resource, call.err = nil, core.NewError(core.Exception, core.RuntimeException, fmt.Sprint(r))
+		}
+		c.mu.Lock()
+		delete(c.attaching, id)
+		delete(c.needed, id)
 		c.mu.Unlock()
-		select {
-		case <-call.done:
-			return call.resource, call.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		close(call.done)
+	}()
+	if detaching != nil {
+		<-detaching.done
+		c.mu.Lock()
+		existing := c.attached[id]
+		c.mu.Unlock()
+		if existing != nil { // the peer refused to detach it
+			call.resource = existing
+			return
 		}
 	}
-	call := &attachCall{done: make(chan struct{})}
-	c.attaching[id] = call
-	c.mu.Unlock()
-
 	call.resource, call.err = c.attach(ctx, id)
-	c.mu.Lock()
-	delete(c.attaching, id)
-	delete(c.needed, id)
-	c.mu.Unlock()
-	close(call.done)
-	return call.resource, call.err
 }
 
 func (c *Connection) attach(ctx context.Context, id uint32) (*RemoteResource, error) {
@@ -831,8 +864,10 @@ func (c *Connection) attach(ctx context.Context, id uint32) (*RemoteResource, er
 	if err := r.loadWanted(ctx); err != nil {
 		c.mu.Lock()
 		delete(c.attached, id)
+		delete(c.needed, id)
 		c.mu.Unlock()
-		go func() { _, _ = c.Request(context.Background(), packet.DetachResource, int64(id)) }()
+		// The next attach waits for this one, so it cannot overtake the detach.
+		_, _ = c.Request(ctx, packet.DetachResource, int64(id))
 		return nil, err
 	}
 	return r, nil
@@ -1065,15 +1100,33 @@ func (c *Connection) Unsubscribe(ctx context.Context, instanceID uint32, index i
 	return err
 }
 
-// Detach stops receiving a resource's notifications; it keeps living for other peers.
+// Detach stops receiving a resource's notifications; it keeps living for other peers. ctx bounds
+// only the wait: a detach that was sent is seen through, and attaching again waits for it.
 func (c *Connection) Detach(ctx context.Context, instanceID uint32) error {
-	if _, err := c.Request(ctx, packet.DetachResource, int64(instanceID)); err != nil {
-		return err
-	}
 	c.mu.Lock()
-	delete(c.attached, instanceID)
+	call := c.detaching[instanceID]
+	if call == nil {
+		call = &detachCall{done: make(chan struct{})}
+		c.detaching[instanceID] = call
+		go func() {
+			_, err := c.Request(context.WithoutCancel(ctx), packet.DetachResource, int64(instanceID))
+			c.mu.Lock()
+			call.err = err
+			if err == nil {
+				delete(c.attached, instanceID)
+			}
+			delete(c.detaching, instanceID)
+			c.mu.Unlock()
+			close(call.done)
+		}()
+	}
 	c.mu.Unlock()
-	return nil
+	select {
+	case <-call.done:
+		return call.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // resolveValue replaces the peer's resource references in a decoded value with attached
@@ -1141,7 +1194,7 @@ func (c *Connection) resolveValue(ctx context.Context, value any) (any, error) {
 func (c *Connection) resolveResource(ctx context.Context, id uint32) (*RemoteResource, error) {
 	c.mu.Lock()
 	r := c.attached[id]
-	if r == nil {
+	if r == nil || c.detaching[id] != nil {
 		r = c.needed[id]
 	}
 	c.mu.Unlock()
