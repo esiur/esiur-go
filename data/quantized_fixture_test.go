@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"testing"
 )
@@ -36,10 +37,26 @@ type quantizedFieldsJSON struct {
 	ZeroPoint *quantizedTensorJSON `json:"ZeroPoint"`
 }
 
+// quantizedOutcome is the outcome of a record at one place: an error, or a word for what happens
+// instead ("notChecked" for a nested record on send).
 type quantizedOutcome struct {
 	ErrorType string `json:"errorType"`
 	Code      int    `json:"code"`
 	Local     bool   `json:"local"`
+	Word      string `json:"-"`
+}
+
+func (o *quantizedOutcome) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '"' {
+		return json.Unmarshal(b, &o.Word)
+	}
+	type plain quantizedOutcome
+	return json.Unmarshal(b, (*plain)(o))
+}
+
+// isRuntimeException is whether the outcome is Execution RuntimeException (code 0).
+func (o quantizedOutcome) isRuntimeException() bool {
+	return o.Word == "" && o.ErrorType == "Exception" && o.Code == 0
 }
 
 type quantizedFixture struct {
@@ -94,12 +111,16 @@ type quantizedFixture struct {
 		Value    string `json:"value"`
 	} `json:"quantizedAccepts"`
 	QuantizedRejects []struct {
-		Name     string              `json:"name"`
-		Kind     string              `json:"kind"`
-		Hex      string              `json:"hex"`
-		Fields   quantizedFieldsJSON `json:"fields"`
-		Message  *string             `json:"message"`
-		Outcomes *struct {
+		Name    string              `json:"name"`
+		Kind    string              `json:"kind"`
+		Hex     string              `json:"hex"`
+		Fields  quantizedFieldsJSON `json:"fields"`
+		Message *string             `json:"message"`
+		// Container and Records are those of a nested entry: what holds the record, and the
+		// record types the value needs besides the built-in one.
+		Container string                `json:"container"`
+		Records   []quantizedRecordJSON `json:"records"`
+		Outcomes  *struct {
 			Send            string           `json:"send"`
 			Argument        quantizedOutcome `json:"argument"`
 			WrittenProperty quantizedOutcome `json:"writtenProperty"`
@@ -107,6 +128,8 @@ type quantizedFixture struct {
 			Reply           quantizedOutcome `json:"reply"`
 			AttachReply     string           `json:"attachReply"`
 			Notification    string           `json:"notification"`
+			// StreamItem is the outcome of a stream item: Go has no streams to check.
+			StreamItem *quantizedOutcome `json:"streamItem"`
 		} `json:"outcomes"`
 	} `json:"quantizedRejects"`
 	QuantizedFields []struct {
@@ -730,20 +753,13 @@ func TestQuantizedRejectsOfTheFixture(t *testing.T) {
 					t.Fatalf("outcomes %+v", o)
 				}
 			case "nested":
-				// Inside a list the record is not checked: it composes and decodes.
-				record := e.Fields.record(t)
-				if got := hex.EncodeToString(MustCompose([]any{record})); got != e.Hex {
-					t.Fatalf("composes to %s, want %s", got, e.Hex)
-				}
-				read, ok := mustParse(t, unhex(t, e.Hex)).([]any)
-				if !ok || len(read) != 1 || !sameAsJSON(t, describeQuantized(t, read[0]), e.Fields) {
-					t.Fatalf("reads back as %v", read)
-				}
-				if ValidateQuantized(read) != nil {
-					t.Fatal("a list is not checked")
-				}
-				if back := read[0].(QuantizedTensor); back.Validate() == nil {
-					t.Fatal("the nested record passes the rules")
+				nestedRejectOfTheFixture(t, e.Container, e.Records, e.Hex, e.Fields, *e.Message)
+				o := e.Outcomes
+				if o == nil || o.Send != "notChecked" || o.ReturnValue.Word != "notChecked" ||
+					!o.Argument.isRuntimeException() || !o.WrittenProperty.isRuntimeException() ||
+					!o.Reply.isRuntimeException() || !o.Reply.Local || o.AttachReply != "attachFails" ||
+					o.Notification != "dropped" || o.StreamItem == nil || !o.StreamItem.isRuntimeException() {
+					t.Fatalf("outcomes %+v", o)
 				}
 			case "reference":
 				raw := unhex(t, e.Hex)
@@ -760,8 +776,17 @@ func TestQuantizedRejectsOfTheFixture(t *testing.T) {
 			}
 		})
 	}
-	if kinds["record"] < 15 || kinds["nested"] == 0 || kinds["reference"] < 2 {
+	if kinds["record"] < 15 || kinds["nested"] != 4 || kinds["reference"] < 2 {
 		t.Fatalf("the rejects are %v", kinds)
+	}
+	var containers []string
+	for _, e := range entries {
+		if e.Kind == "nested" {
+			containers = append(containers, e.Container)
+		}
+	}
+	if !slices.Equal(containers, []string{"list", "map", "tuple", "record"}) {
+		t.Fatalf("the nested entries are in %v", containers)
 	}
 }
 
@@ -1023,5 +1048,149 @@ func TestQuantizedBlocksKeepNilEmptyAndZerosApart(t *testing.T) {
 	back := mustParse(t, MustCompose(matrix)).(QuantizedTensor)
 	if !reflect.DeepEqual(back.Blocks, []uint32{0, 0}) {
 		t.Fatalf("a list of zeros reads back as %#v", back.Blocks)
+	}
+}
+
+// quantizedRecordJSON is a record type a nested entry needs, in the form of the lease sections.
+type quantizedRecordJSON struct {
+	TypeDefID string `json:"typeDefId"`
+	Name      string `json:"name"`
+	Fields    []struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
+	} `json:"fields"`
+}
+
+// nestedOuter is the Go type of the record LeasedOuter of the lease sections.
+type nestedOuter struct {
+	Inner any `esiur:"inner"`
+	Step  any `esiur:"step"`
+}
+
+// nestedRejectOfTheFixture checks a nested entry of quantizedRejects (docs/tensor-quantized.md, "A
+// record inside another value"): the value composes to hex, the parser notes the record it
+// decodes, the check on send passes the value and the check on receipt refuses it with message.
+func nestedRejectOfTheFixture(t *testing.T, container string, records []quantizedRecordJSON, wire string, fields quantizedFieldsJSON, message string) {
+	t.Helper()
+	registry := NewTypeRegistry()
+	for _, r := range records {
+		id, err := strconv.ParseUint(r.TypeDefID, 10, 64)
+		if err != nil || r.Name != "LeasedOuter" {
+			t.Fatalf("a record %s %s", r.TypeDefID, r.Name)
+		}
+		def := &TypeDefinition{ID: id, Kind: KindRecord, Name: r.Name, GoType: reflect.TypeOf(nestedOuter{})}
+		for _, f := range r.Fields {
+			raw := unhex(t, f.Type)
+			tru, used, err := ParseTru(raw, 0, len(raw), DefaultMaximumTypeMetadataDepth)
+			if err != nil || used != len(raw) {
+				t.Fatalf("the type of %s: %v", f.Name, err)
+			}
+			def.Properties = append(def.Properties, TypeDefProperty{Name: f.Name, ValueType: tru})
+		}
+		if _, err := registry.Add(def); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want := map[bool]int{true: 1, false: 0}[container == "record"]; len(records) != want {
+		t.Fatalf("%d records for a %s", len(records), container)
+	}
+
+	record := fields.record(t)
+	var value any
+	var innerOf func(read any) any
+	switch container {
+	case "list":
+		value = []any{record}
+		innerOf = func(read any) any { return read.([]any)[0] }
+	case "map":
+		value = Map{{Key: "k", Value: record}}
+		innerOf = func(read any) any { v, _ := read.(Map).Get("k"); return v }
+	case "tuple":
+		value = TypedTuple{Types: []Tru{T.String, T.QuantizedTensor}, Values: []any{"a", *record}}
+		innerOf = func(read any) any { return read.(TypedTuple).Values[1] }
+	case "record":
+		value = nestedOuter{Inner: record, Step: "x"}
+		innerOf = func(read any) any { return read.(nestedOuter).Inner }
+	default:
+		t.Fatalf("a record in a %s", container)
+	}
+	composed, err := (&Composer{Types: registry}).Compose(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hex.EncodeToString(composed); got != wire {
+		t.Fatalf("composes to\n%s, want\n%s", got, wire)
+	}
+
+	before := WellKnownRecordsDecoded()
+	read, err := NewParser(registry).Parse(unhex(t, wire))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The parser's note, which is what makes a receiver walk the value.
+	if WellKnownRecordsDecoded() != before+1 {
+		t.Fatalf("the parser noted %d records", WellKnownRecordsDecoded()-before)
+	}
+	if inner := innerOf(read); !sameAsJSON(t, describeQuantized(t, inner), fields) {
+		t.Fatalf("reads back as %v", describeQuantized(t, inner))
+	}
+	// The value composes again to its bytes.
+	again, err := (&Composer{Types: registry}).Compose(read)
+	if err != nil || hex.EncodeToString(again) != wire {
+		t.Fatalf("composes again to %x (%v)", again, err)
+	}
+
+	// A sender checks the top level only; a receiver every record in the value.
+	if err := ValidateQuantized(value); err != nil {
+		t.Fatalf("a sender checks it: %v", err)
+	}
+	if err := ValidateQuantizedReceived(read, false); err != nil {
+		t.Fatalf("checked without the note: %v", err)
+	}
+	var refusal *QuantizedTensorError
+	for _, err := range []error{ValidateQuantizedNested(read), ValidateQuantizedReceived(read, true), ValidateQuantizedNested(value)} {
+		if err == nil || err.Error() != message || !errors.As(err, &refusal) {
+			t.Fatalf("refused with %v, want %q", err, message)
+		}
+	}
+}
+
+// The check on receipt walks lists, map values, tuples and records at any depth, in order, and
+// nothing else: not the keys of a map.
+func TestANestedQuantizedTensorIsFoundAtAnyDepth(t *testing.T) {
+	scale := MustTensor([]int{}, []float32{1})
+	good := QuantizedTensor{Scale: scale, Values: MustTensor([]int{2}, []int8{1, 2})}
+	float := QuantizedTensor{Scale: scale, Values: MustTensor([]int{2}, []float32{1, 2})}
+	noScale := QuantizedTensor{Values: MustTensor([]int{2}, []int8{1, 2})}
+	const floatMessage = "QuantizedTensor `Values` must be a tensor of a quantized element type, not Float32."
+	const scaleMessage = "QuantizedTensor `Scale` must not be null."
+	deep := any(&float)
+	for range 50 {
+		deep = []any{deep}
+	}
+	outer := &TypeDefinition{ID: 2, Kind: KindRecord, Name: "LeasedOuter"}
+	for _, c := range []struct {
+		name    string
+		value   any
+		message string
+	}{
+		{"valid records", []any{good, &good, Map{{Key: 1, Value: good}}}, ""},
+		{"a key is not walked", Map{{Key: noScale, Value: "x"}}, ""},
+		{"in byte order", []any{Map{{Key: noScale, Value: "x"}}, TypedTuple{Values: []any{[]QuantizedTensor{good}, nestedOuter{Inner: []any{float}}}}, noScale}, floatMessage},
+		{"at any depth", deep, floatMessage},
+		{"a typed list", []QuantizedTensor{good, noScale}, scaleMessage},
+		{"a Go map in the order of its keys", map[string]QuantizedTensor{"b": noScale, "a": float}, floatMessage},
+		{"a record by pointer", &nestedOuter{Inner: &noScale}, scaleMessage},
+		{"a record with leases", &LeasedRecord{Definition: outer, Values: []any{[]any{float}, "x"}}, floatMessage},
+		{"tensors and numbers hold none", []any{scale, []int32{1}, "x", nil}, ""},
+	} {
+		err := ValidateQuantizedNested(c.value)
+		if (c.message == "" && err != nil) || (c.message != "" && (err == nil || err.Error() != c.message)) {
+			t.Fatalf("%s: %v, want %q", c.name, err, c.message)
+		}
+		// Without the parser's note only the top level is checked.
+		if err := ValidateQuantizedReceived(c.value, false); err != nil {
+			t.Fatalf("%s: checked without the note: %v", c.name, err)
+		}
 	}
 }

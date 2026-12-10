@@ -1167,12 +1167,14 @@ func (c *Connection) dispatchReply(action uint8, callbackID uint32, tdu *data.Pa
 		// A call ends at its ending reply, and its argument leases with it, with no packet.
 		c.endCall(p.call, false)
 	}
+	decodedBefore := data.WellKnownRecordsDecoded()
 	value, err := c.Decode(tdu)
-	// A QuantizedTensor result that breaks the rules of its own fails the call here, with
+	// A QuantizedTensor in the result that breaks the rules of its own fails the call here, with
 	// Execution RuntimeException (docs/tensor-quantized.md, "Validation"): a Completed reply that
 	// ends a call of a function that does not stream.
 	if err == nil && action == packet.ReplyCompleted && p.call != nil && !streamed {
-		if refused := data.ValidateQuantized(value); refused != nil {
+		nested := data.WellKnownRecordsDecoded() != decodedBefore
+		if refused := data.ValidateQuantizedReceived(value, nested); refused != nil {
 			c.settle(p, nil, quantizedRefusal(refused))
 			return
 		}

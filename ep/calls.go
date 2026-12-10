@@ -621,12 +621,19 @@ func quantizedRefusal(err error) *core.Error {
 	return &core.Error{Type: core.Exception, Code: core.RuntimeException, Message: err.Error(), Cause: err}
 }
 
-// validateQuantizedValues checks each value that is a QuantizedTensor at the top level: an
-// argument, never a record nested inside one. The first that fails is the error, as
-// quantizedRefusal makes it.
+// validateQuantizedValues checks each value that is a QuantizedTensor at the top level, as a
+// sender does: an argument, never a record nested inside one. The first that fails is the error,
+// as quantizedRefusal makes it.
 func validateQuantizedValues(values []any) *core.Error {
+	return validateQuantizedReceived(values, false)
+}
+
+// validateQuantizedReceived checks received values as data.ValidateQuantizedReceived does, in
+// order: with nested, every QuantizedTensor in them at any depth. The first that fails is the
+// error, as quantizedRefusal makes it.
+func validateQuantizedReceived(values []any, nested bool) *core.Error {
 	for _, value := range values {
-		if err := data.ValidateQuantized(value); err != nil {
+		if err := data.ValidateQuantizedReceived(value, nested); err != nil {
 			return quantizedRefusal(err)
 		}
 	}
@@ -738,7 +745,7 @@ func (c *Connection) receiveLeased(p *pending, tdu *data.ParsedTdu, streamed boo
 	// before anything is read; one that fails releases the result's leases
 	// (docs/tensor-quantized.md, "Heads and leases").
 	checkRecord := func() bool {
-		if err := data.ValidateQuantized(read.Value); err != nil {
+		if err := data.ValidateQuantizedReceived(read.Value, read.WellKnown); err != nil {
 			c.leases.releaseHandles(handles)
 			c.settle(p, nil, quantizedRefusal(err))
 			return false
@@ -911,8 +918,9 @@ func (h *hostedSession) bindCall(ctx context.Context, callbackID uint32, functio
 	}
 	// A QuantizedTensor argument is checked by the rules of its own, a field that is a head by its
 	// descriptor, so a record that fails loads nothing (docs/tensor-quantized.md, "Heads and
-	// leases").
-	if err := validateQuantizedValues(read.Arguments); err != nil {
+	// leases"), and so is one anywhere inside an argument when the parser decoded one ("A record
+	// inside another value").
+	if err := validateQuantizedReceived(read.Arguments, read.WellKnown); err != nil {
 		releaseNamed()
 		return answer(err)
 	}

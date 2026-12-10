@@ -656,7 +656,8 @@ func (q *QuantizedTensor) Validate() error {
 // property or an event argument. A QuantizedTensor is validated, whatever the member declares,
 // and so is a LeasedRecord of Esiur.QuantizedTensor, from the descriptors of its heads, before any
 // lease is loaded. Any other value, a nil *QuantizedTensor (Null) and a record nested inside
-// another value are not checked here.
+// another value are not checked here: this is the check on send, and ValidateQuantizedReceived
+// the check on receipt.
 func ValidateQuantized(value any) error {
 	switch v := value.(type) {
 	case QuantizedTensor:
@@ -677,6 +678,124 @@ func ValidateQuantized(value any) error {
 		return f.validate()
 	}
 	return nil
+}
+
+// ValidateQuantizedReceived is the check of "Validation" for a value this side received: with
+// nested, which says that the parser decoded a well-known record while it decoded the message
+// (WellKnownRecordsDecoded changed), ValidateQuantizedNested; without, ValidateQuantized, since
+// the value then holds no record at any depth (docs/tensor-quantized.md, "A record inside another
+// value").
+func ValidateQuantizedReceived(value any, nested bool) error {
+	if nested {
+		return ValidateQuantizedNested(value)
+	}
+	return ValidateQuantized(value)
+}
+
+// ValidateQuantizedNested validates every QuantizedTensor in a received value, at any depth: the
+// value itself, and a record in the items of a list, the values of a map, the elements of a tuple
+// and the fields of a record, in the order of the bytes, the first that breaks a rule giving the
+// error. The keys of a map are not walked, nor is anything else: a tensor, a ragged tensor, a
+// lease, a typed list of numbers. A QuantizedTensor, or a LeasedRecord of one, is validated and
+// not walked. The values of a Go map, and the fields of a record decoded to a map[string]any, have
+// no order of the bytes left: they are walked in the order of their keys as text.
+func ValidateQuantizedNested(value any) error {
+	switch v := value.(type) {
+	case nil, string, []byte, bool, AnyTensor, AnyRaggedTensor, *LeaseRef, *TensorHead, TensorLoader, Tru, *TypeDefInfo:
+		return nil
+	case QuantizedTensor, *QuantizedTensor:
+		return ValidateQuantized(v)
+	case *LeasedRecord:
+		if v == nil {
+			return nil
+		}
+		if v.Definition != nil && v.Definition.ID == QuantizedTensorTypeDefID {
+			return ValidateQuantized(v)
+		}
+		return validateQuantizedItems(v.Values)
+	case []any:
+		return validateQuantizedItems(v)
+	case Map:
+		for _, entry := range v {
+			if err := ValidateQuantizedNested(entry.Value); err != nil {
+				return err
+			}
+		}
+		return nil
+	case TypedTuple:
+		return validateQuantizedItems(v.Values)
+	case *TypedTuple:
+		if v == nil {
+			return nil
+		}
+		return validateQuantizedItems(v.Values)
+	}
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array:
+		if !mayHoldRecord(rv.Type().Elem()) {
+			return nil
+		}
+		for i := 0; i < rv.Len(); i++ {
+			if err := ValidateQuantizedNested(rv.Index(i).Interface()); err != nil {
+				return err
+			}
+		}
+	case reflect.Map:
+		if !mayHoldRecord(rv.Type().Elem()) {
+			return nil
+		}
+		keys := rv.MapKeys()
+		texts := make([]string, len(keys))
+		order := make([]int, len(keys))
+		for i, key := range keys {
+			texts[i], order[i] = fmt.Sprint(key.Interface()), i
+		}
+		slices.SortStableFunc(order, func(a, b int) int { return strings.Compare(texts[a], texts[b]) })
+		for _, i := range order {
+			if err := ValidateQuantizedNested(rv.MapIndex(keys[i]).Interface()); err != nil {
+				return err
+			}
+		}
+	case reflect.Struct:
+		// A record of a Go type: its exported fields, in the order of the struct.
+		for i := 0; i < rv.NumField(); i++ {
+			if field := rv.Field(i); field.CanInterface() && mayHoldRecord(field.Type()) {
+				if err := ValidateQuantizedNested(field.Interface()); err != nil {
+					return err
+				}
+			}
+		}
+	case reflect.Pointer:
+		// A record held by a field of a pointer type.
+		if !rv.IsNil() && rv.Elem().Kind() == reflect.Struct {
+			return ValidateQuantizedNested(rv.Elem().Interface())
+		}
+	}
+	return nil
+}
+
+func validateQuantizedItems(items []any) error {
+	for _, item := range items {
+		if err := ValidateQuantizedNested(item); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// mayHoldRecord is whether a value of t can hold a record: never a number, a string or a list of
+// them.
+func mayHoldRecord(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Interface, reflect.Struct:
+		return true
+	case reflect.Slice, reflect.Array, reflect.Map:
+		return mayHoldRecord(t.Elem())
+	case reflect.Pointer:
+		return t.Elem().Kind() == reflect.Struct
+	}
+	return false
 }
 
 // QuantizedTensorFromLeased makes whole a record received under the handle API (InvokeLeased:

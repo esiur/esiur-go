@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"reflect"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -503,8 +504,22 @@ func (p *Parser) recordValues(t *ParsedTdu, def *TypeDefinition, depth int, onHe
 	if offset != ends {
 		return nil, false, parseErr("Record '%s' has data after its last property.", def.Name)
 	}
+	if IsWellKnownTypeDefID(def.ID) {
+		wellKnownRecordsDecoded.Add(1)
+	}
 	return values, heads, nil
 }
+
+// wellKnownRecordsDecoded counts the well-known records the parser has decoded, in every parser
+// of the process (docs/tensor-quantized.md, "A record inside another value").
+var wellKnownRecordsDecoded atomic.Uint64
+
+// WellKnownRecordsDecoded is the parser's note that it decoded a well-known record: the number it
+// has decoded so far, in every parser of the process. A receiver reads it before and after it
+// decodes a message, and walks the value for a nested QuantizedTensor only when it changed
+// (ValidateQuantizedReceived). Messages decoded at the same time see each other's records, which
+// costs a walk of a value that holds none and never misses one that does.
+func WellKnownRecordsDecoded() uint64 { return wellKnownRecordsDecoded.Load() }
 
 // BuildRecord is the value of a record of def whose properties hold values, in definition
 // order: a value of its Go type, or a map[string]any when it has none. It finishes a
