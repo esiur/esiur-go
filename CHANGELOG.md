@@ -190,6 +190,22 @@
   its leased arguments fail, and its late result is dropped. The `ctx` of a call with a deadline is
   also cancelled once its function has returned, so work a function leaves behind must not depend
   on it. A `Deadline` that is no integer from 0 to 2147483647 is answered `ParseError`.
+- **Cancel any call** (`docs/call-deadline.md` of esiur-ts, "Cancel"). **Behaviour change: a
+  call whose `ctx` is cancelled** (`context.Canceled`, not its deadline) while it is pending is
+  now also ended at the node: after its argument leases end with `LeaseEnded`, as before, the
+  caller sends `TerminateExecution` for it and waits for neither answer; `NotAllowed` from a node
+  that cancels only streams, and the late reply, are ignored. The caller still sees `ctx.Err()`,
+  at once. Nothing is sent for a `ctx` cancelled before the request is sent, nor once the call's
+  ending reply has arrived. A node now accepts `TerminateExecution` (`0x1D`) for any call in
+  progress on the connection, which it used to answer `NotImplemented`: its managers are asked
+  for `security.ActionTerminateExecution` (a refusal is `NotAllowed` and the call goes on), then
+  the call ends as at its deadline, answered once with the new code `core.Cancelled` (51,
+  Management, "The call was cancelled."), the reads of its leased arguments stopped, a call still
+  waiting for admission taken out of its queue, and its function's `ctx` cancelled with
+  `context.Canceled` (`context.Cause` is the `Cancelled` error); a later result is dropped. Then
+  the request is answered `Completed`. An unknown or already answered callback id, or a call
+  whose deadline is due, is answered `NotAllowed`. A `Cancelled` answer from a node is a
+  `*core.Error` for which `errors.Is(err, context.Canceled)` holds.
 
 ## v0.2.0-rc.1
 
