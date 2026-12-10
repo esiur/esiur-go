@@ -174,7 +174,7 @@ class Quant extends Resource {
     const scale = q.Scale as Tensor;
     const fp8 = values.element === TruIdentifier.Float8E4M3 || values.element === TruIdentifier.Float8E5M2;
     return new QuantizedTensor({
-      Axis: q.Axis, BlockSize: q.BlockSize, Packing: q.Packing, Width: q.Width, ZeroPoint: q.ZeroPoint,
+      Blocks: q.Blocks, Packing: q.Packing, Width: q.Width, ZeroPoint: q.ZeroPoint,
       Values: fp8 ? new Tensor(values.element, values.shape, Uint8Array.from(values.data as Uint8Array, (v) => v ^ 0x80)) : values,
       Scale: new Tensor(t.f32, scale.shape, Float32Array.from(scale.data as Float32Array, (v) => v * 2)),
     });

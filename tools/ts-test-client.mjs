@@ -127,7 +127,7 @@ if (options.quantized) {
   const tensorReport = (v) => v instanceof Tensor
     ? { type: v.toString(), hex: Buffer.from(v.data.buffer, v.data.byteOffset, v.data.byteLength).toString("hex") } : null;
   const recordReport = (q) => q instanceof QuantizedTensor ? {
-    Axis: q.Axis, BlockSize: q.BlockSize, Packing: q.Packing, Scale: tensorReport(q.Scale), Values: tensorReport(q.Values),
+    Blocks: q.Blocks, Packing: q.Packing, Scale: tensorReport(q.Scale), Values: tensorReport(q.Values),
     Width: q.Width, ZeroPoint: tensorReport(q.ZeroPoint),
   } : String(q);
   const scale = () => new Tensor(t.f32, [], new Float32Array([0.5]));
@@ -151,7 +151,7 @@ if (options.quantized) {
       Scale: scale(), Values: new Tensor(t.f8e5m2, [5], new Uint8Array([0x3c, 0x7e, 0x80, 0x7b, 0x01])) })));
     // Per-channel Int8 values of 64 x 64 above the inline limit of both sides.
     const large = new QuantizedTensor({
-      Axis: 0,
+      Blocks: QuantizedTensor.perAxis(2, 0),
       Scale: new Tensor(t.f32, [64], Float32Array.from({ length: 64 }, (_, i) => 1 / (i + 1))),
       Values: new Tensor(t.i8, [64, 64], Int8Array.from({ length: 64 * 64 }, (_, i) => (i * 7 + 3) << 24 >> 24)),
     });

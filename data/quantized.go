@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/big"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,23 +53,26 @@ var quantizedElements = map[TruIdentifier]bool{
 // not copied when it is set: it must not be changed in place afterwards.
 //
 // The parser decodes whatever a field holds. When a field of a decoded record does not fit its Go
-// field (Packing sent as UInt16 300, BlockSize as Int8 -1 or Null, Values as a string, ...), that
-// Go field keeps its zero value and the record keeps the seven fields as they were decoded: the
-// rules (rule 0 first), the composer and Dequantize read those, so the record is judged by what
-// was sent, refused with the rule's message, and composed back as it was received. They are
-// dropped once any exported field is changed in code to another value, and the record is then
-// its fields. A record built in code holds none, and its integer fields always pass rule 0.
+// field (Packing sent as UInt16 300 or as Float32 1, Width as Int8 -1 or Null, Blocks as a plain
+// list, Values as a string, ...), that Go field keeps its zero value and the record keeps the six
+// fields as they were decoded: the rules (rule 0 first, which goes by the type a field was sent
+// as), the composer and Dequantize read those, so the record is judged by what was sent, refused
+// with the rule's message, and composed back as it was received. They are dropped once any
+// exported field is changed in code to another value, and the record is then its fields. A record
+// built in code holds none, and its integer fields always pass rule 0.
 type QuantizedTensor struct {
-	// Axis is the dimension of the logical shape the scale runs along; nil when the scale is
-	// per tensor.
-	Axis *uint8
-	// BlockSize is the elements per block along Axis for blocked quantization; 0 when not
-	// blocked.
-	BlockSize uint32
+	// Blocks has one item per dimension of the logical shape: the elements one scale covers
+	// along that dimension, or 0 when one scale covers all of it. It is nil (Null on the wire)
+	// when the scale is per tensor. QuantizedPerAxis and QuantizedBlocked give the two common
+	// forms. An empty list that is not nil is sent as an empty list, which is valid only for
+	// values of rank 0, and a list of zeros is sent as it is: neither is turned into nil.
+	Blocks []uint32
 	// Packing is how Values is packed (QuantizedPackingInt4, ...); 0 when it is not.
 	Packing uint8
-	// Scale is the scale: rank 0 (per tensor), 1 (per axis) or the logical rank (blocked).
-	Scale *Tensor[float32]
+	// Scale is the scale: a tensor of Float16, BFloat16, Float32 or Float64 with one element
+	// per block, whose shape is the logical shape without the dimensions whose block is 0 and
+	// with ceil(D[d] / Blocks[d]) in each of the others; rank 0 when Blocks is nil.
+	Scale AnyTensor
 	// Values is the quantized values: a tensor of Int8, UInt8, Int16, UInt16, Int32,
 	// Float8E4M3 or Float8E5M2, or of UInt8 bytes with a packing.
 	Values AnyTensor
@@ -81,13 +85,49 @@ type QuantizedTensor struct {
 	wire *quantizedWire
 }
 
-// quantizedWire is the seven fields of a decoded record as the parser left them, in the order of
+// QuantizedPerAxis is the Blocks of a per-axis record: one scale per element along axis of a
+// logical shape of rank dimensions, 1 at axis and 0 elsewhere. Scale then has rank 1 and the
+// size of that dimension. A per-tensor record has nil Blocks.
+//
+// It panics with "Axis 3 is outside rank 2." when axis is not a dimension of the shape.
+func QuantizedPerAxis(rank, axis int) []uint32 {
+	blocks := make([]uint32, len(QuantizedBlocked(rank, axis, 1)))
+	blocks[axis] = 1
+	return blocks
+}
+
+// QuantizedBlocked is the Blocks of a record blocked along one axis: one scale per blockSize
+// elements along axis and per element along every other dimension, blockSize at axis and 1
+// elsewhere. Scale then has the logical shape except at axis, where it is ceil(D / blockSize).
+//
+// It panics with "Axis 3 is outside rank 2." when axis is not a dimension of the shape, and
+// with "Block size 0 is not from 1 to 4294967295." when blockSize is 0.
+func QuantizedBlocked(rank, axis int, blockSize uint32) []uint32 {
+	if axis < 0 || axis >= rank {
+		panic(fmt.Sprintf("Axis %d is outside rank %d.", axis, rank))
+	}
+	if blockSize == 0 {
+		panic(fmt.Sprintf("Block size 0 is not from 1 to %d.", uint32(math.MaxUint32)))
+	}
+	blocks := make([]uint32, rank)
+	for d := range blocks {
+		blocks[d] = 1
+	}
+	blocks[axis] = blockSize
+	return blocks
+}
+
+// quantizedWire is the six fields of a decoded record as the parser left them, in the order of
 // the definition, and the exported fields as the parser set them: the record stands for the
 // decoded fields while its exported fields are still those.
 type quantizedWire struct {
 	fields []any
 	set    QuantizedTensor
-	axis   uint8
+}
+
+// sameBlocks reports two Blocks that are the same on the wire: both nil, or the same items.
+func sameBlocks(a, b []uint32) bool {
+	return (a == nil) == (b == nil) && slices.Equal(a, b)
 }
 
 // wireFields is the fields as they were decoded, while the exported fields are unchanged; nil
@@ -98,9 +138,8 @@ func (q *QuantizedTensor) wireFields() []any {
 		return nil
 	}
 	s := &w.set
-	if q.Axis != s.Axis || (q.Axis != nil && *q.Axis != w.axis) || q.BlockSize != s.BlockSize ||
-		q.Packing != s.Packing || q.Width != s.Width || q.Scale != s.Scale || q.Values != s.Values ||
-		q.ZeroPoint != s.ZeroPoint {
+	if !sameBlocks(q.Blocks, s.Blocks) || q.Packing != s.Packing || q.Width != s.Width || q.Scale != s.Scale ||
+		q.Values != s.Values || q.ZeroPoint != s.ZeroPoint {
 		return nil
 	}
 	return w.fields
@@ -120,47 +159,29 @@ func quantizedWireValues(value any) []any {
 	return nil
 }
 
-// quantizedFromFields is the record of the seven decoded field values of Esiur.QuantizedTensor,
-// in the order of the definition. A value that fits its Go field is set there; when one does
-// not, the record keeps all seven as they came (see QuantizedTensor).
+// quantizedFromFields is the record of the six decoded field values of Esiur.QuantizedTensor, in
+// the order of the definition. A value that fits its Go field is set there: an integer of any
+// width in range, a typed list of integers in range, a tensor. When one does not, the record
+// keeps all six as they came (see QuantizedTensor).
 func quantizedFromFields(values []any) QuantizedTensor {
 	var q QuantizedTensor
 	fits := true
-	integer := func(value any, maximum uint64, nullable bool) (uint64, bool) {
-		if value == nil {
-			if !nullable {
-				fits = false
-			}
-			return 0, false
-		}
-		n, ok := wholeNumber(value)
+	integer := func(value any, maximum uint64) uint64 {
+		n, ok := integerOf(value)
 		if !ok || n.Sign() < 0 || !n.IsUint64() || n.Uint64() > maximum {
 			fits = false
-			return 0, false
+			return 0
 		}
-		return n.Uint64(), true
+		return n.Uint64()
 	}
-	if a, ok := integer(values[0], math.MaxUint8, true); ok {
-		axis := uint8(a)
-		q.Axis = &axis
-	}
-	if b, ok := integer(values[1], math.MaxUint32, false); ok {
-		q.BlockSize = uint32(b)
-	}
-	if p, ok := integer(values[2], math.MaxUint8, false); ok {
-		q.Packing = uint8(p)
-	}
-	if w, ok := integer(values[5], math.MaxUint32, false); ok {
-		q.Width = uint32(w)
-	}
-	switch s := values[3].(type) {
-	case nil:
-	case *Tensor[float32]:
-		q.Scale = s
-	default:
+	if blocks, ok := integerListOf(values[0]); ok {
+		q.Blocks = blocks
+	} else {
 		fits = false
 	}
-	for i, field := range []*AnyTensor{4: &q.Values, 6: &q.ZeroPoint} {
+	q.Packing = uint8(integer(values[1], math.MaxUint8))
+	q.Width = uint32(integer(values[4], math.MaxUint32))
+	for i, field := range []*AnyTensor{2: &q.Scale, 3: &q.Values, 5: &q.ZeroPoint} {
 		if field == nil {
 			continue
 		}
@@ -173,18 +194,17 @@ func quantizedFromFields(values []any) QuantizedTensor {
 		}
 	}
 	if !fits {
-		w := &quantizedWire{fields: append([]any{}, values...), set: q}
-		if q.Axis != nil {
-			w.axis = *q.Axis
-		}
-		q.wire = w
+		set := q
+		set.Blocks = slices.Clone(q.Blocks)
+		q.wire = &quantizedWire{fields: append([]any{}, values...), set: set}
 	}
 	return q
 }
 
-// wholeNumber is the value of an integer of any width, or of a float whose value is an integer;
-// false for anything else (rule 0 of "Validation" goes by value, not by type).
-func wholeNumber(value any) (*big.Int, bool) {
+// integerOf is the value of a field that holds an integer type of any width; false for anything
+// else, a float whose value is an integer included (rule 0 of "Validation" goes by the type a
+// field was sent as, then by value).
+func integerOf(value any) (*big.Int, bool) {
 	switch v := value.(type) {
 	case int:
 		return big.NewInt(int64(v)), true
@@ -210,78 +230,142 @@ func wholeNumber(value any) (*big.Int, bool) {
 		return v.Big(), true
 	case UInt128:
 		return v.Big(), true
-	case float32:
-		return wholeFloat(float64(v))
-	case float64:
-		return wholeFloat(v)
-	case Float16:
-		return wholeFloat(float64(v.Float32()))
-	case BFloat16:
-		return wholeFloat(float64(v.Float32()))
 	}
 	return nil, false
 }
 
-func wholeFloat(f float64) (*big.Int, bool) {
-	if math.IsInf(f, 0) || math.IsNaN(f) || f != math.Trunc(f) {
+// integerListOf is the Blocks a field holds: nil for Null (and for a nil list of integers, which
+// is what a record built in code holds), or the items of a typed list of an integer type, each
+// from 0 to 4294967295. It is false for anything else: a list of another type, a plain list
+// whatever its items, raw bytes (a []uint8, which is RawData here and never a typed list: the
+// record parser widens a TypedList<UInt8> it reads in Blocks), a single integer, a string, a
+// list with an item out of range, and a sentField.
+func integerListOf(value any) ([]uint32, bool) {
+	switch v := value.(type) {
+	case nil:
+		return nil, true
+	case []uint32:
+		if v == nil {
+			return nil, true
+		}
+		return append(make([]uint32, 0, len(v)), v...), true
+	case []uint8:
 		return nil, false
 	}
-	n, _ := big.NewFloat(f).Int(nil)
-	return n, true
+	rv := reflect.ValueOf(value)
+	if rv.Kind() != reflect.Slice {
+		return nil, false
+	}
+	switch rv.Type().Elem().Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+	default:
+		if e := rv.Type().Elem(); e != reflect.TypeOf(Int128{}) && e != reflect.TypeOf(UInt128{}) {
+			return nil, false
+		}
+	}
+	if rv.IsNil() {
+		return nil, true
+	}
+	blocks := make([]uint32, rv.Len())
+	for i := range blocks {
+		var item any
+		switch e := rv.Index(i); {
+		case e.CanInt():
+			item = e.Int()
+		case e.CanUint():
+			item = e.Uint()
+		default:
+			item = e.Interface()
+		}
+		n, ok := integerOf(item)
+		if !ok || n.Sign() < 0 || !n.IsUint64() || n.Uint64() > math.MaxUint32 {
+			return nil, false
+		}
+		blocks[i] = uint32(n.Uint64())
+	}
+	return blocks, true
 }
 
-// ruleZeroField is rule 0 of "Validation" for one integer field: its value, whatever type it was
-// decoded as, is an integer from 0 to maximum, or Null where nullable.
-func ruleZeroField(name string, value any, maximum uint64, nullable bool) (uint64, bool, error) {
-	allowed := fmt.Sprintf("an integer from 0 to %d", maximum)
-	if nullable {
-		allowed = "null or " + allowed
-	}
-	if value == nil {
-		if nullable {
-			return 0, false, nil
+// sentField is a field of a decoded Esiur.QuantizedTensor that is declared an integer, or a list
+// of integers, and did not arrive as one in range (Packing as a Float32, Width as Null, Blocks as
+// a plain list): the value it decoded to, and the bytes of its TDU. Rule 0 refuses it whatever
+// the value, and the composer writes the bytes again, so a relay passes the field on as it
+// arrived and the node that binds the record refuses it with the same message. The composer
+// alone would write another form of some values: a Float32 1 as the Int8 1, which rule 0 takes.
+// It is found only among the fields a decoded record keeps (LeasedRecord.Values, under the
+// handle API).
+type sentField struct {
+	value any
+	raw   []byte
+}
+
+// String is the value the field decoded to.
+func (s sentField) String() string { return fmt.Sprint(s.value) }
+
+// quantizedDecodedField is field index of Esiur.QuantizedTensor as the record parser hands it
+// on. typed says the field arrived as a Typed TDU, and sent is the bytes of its TDU, or nil when
+// the TDU took its type from the declaration.
+//
+// Blocks sent as a TypedList<UInt8> decodes to the []uint8 that RawData also decodes to; it
+// becomes the []uint32 of the declared type here, where the two can still be told apart. Every
+// item of it is in range, so it is the list the record would hold anyway. Then an integer field
+// that did not arrive as an integer, or Blocks that is neither Null nor a list of integers in
+// range, is a sentField.
+func quantizedDecodedField(index int, value any, typed bool, sent []byte) any {
+	fits := true
+	switch index {
+	case 0:
+		if items, ok := value.([]uint8); ok && typed {
+			blocks := make([]uint32, len(items))
+			for i, item := range items {
+				blocks[i] = uint32(item)
+			}
+			return blocks
 		}
-		return 0, false, quantizedFail("`%s` must be %s, not Null.", name, allowed)
+		_, fits = integerListOf(value)
+	case 1, 4:
+		_, fits = integerOf(value)
 	}
-	n, ok := wholeNumber(value)
+	if fits || sent == nil {
+		return value
+	}
+	return sentField{value: value, raw: append([]byte{}, sent...)}
+}
+
+// ruleZeroField is rule 0 of "Validation" for Packing or Width: the field holds an integer type
+// and its value is from 0 to maximum. An integer out of range is named in decimal; anything else
+// (a float, a decimal, a Bool, a string, Null) gets the message with no tail, the same in every
+// library. The type is judged first, so a float is never named, whatever its value.
+func ruleZeroField(name string, value any, maximum uint64) (uint64, error) {
+	n, ok := integerOf(value)
 	if !ok {
-		return 0, false, quantizedFail("`%s` must be %s, not %v.", name, allowed, value)
+		return 0, quantizedFail("`%s` must be an integer from 0 to %d.", name, maximum)
 	}
 	if n.Sign() < 0 || !n.IsUint64() || n.Uint64() > maximum {
-		return 0, false, quantizedFail("`%s` must be %s, not %s.", name, allowed, n)
+		return 0, quantizedFail("`%s` must be an integer from 0 to %d, not %s.", name, maximum, n)
 	}
-	return n.Uint64(), true, nil
+	return n.Uint64(), nil
 }
 
-// quantizedFieldsOf reads the seven field values of a record, in the order of the definition, as
-// they are held: the integer fields by rule 0, in the order Axis, BlockSize, Packing, Width.
+// quantizedFieldsOf reads the six field values of a record, in the order of the definition, as
+// they are held: the integer fields by rule 0, in the order Packing, Width, Blocks.
 func quantizedFieldsOf(values []any) (quantizedFields, error) {
 	var f quantizedFields
-	axis, present, err := ruleZeroField("Axis", values[0], math.MaxUint8, true)
+	packing, err := ruleZeroField("Packing", values[1], math.MaxUint8)
 	if err != nil {
 		return f, err
 	}
-	if present {
-		a := uint8(axis)
-		f.axis = &a
-	}
-	blockSize, _, err := ruleZeroField("BlockSize", values[1], math.MaxUint32, false)
+	width, err := ruleZeroField("Width", values[4], math.MaxUint32)
 	if err != nil {
 		return f, err
 	}
-	packing, _, err := ruleZeroField("Packing", values[2], math.MaxUint8, false)
-	if err != nil {
-		return f, err
+	blocks, ok := integerListOf(values[0])
+	if !ok {
+		return f, quantizedFail("`Blocks` must be null or a list of integers from 0 to %d.", uint32(math.MaxUint32))
 	}
-	width, _, err := ruleZeroField("Width", values[5], math.MaxUint32, false)
-	if err != nil {
-		return f, err
-	}
-	f.blockSize, f.packing, f.width = uint32(blockSize), uint8(packing), uint32(width)
-	f.scale, f.values, f.zeroPoint = values[3], values[4], values[6]
-	if s, ok := f.scale.(*Tensor[float32]); ok && s == nil {
-		f.scale = nil
-	}
+	f.blocks, f.packing, f.width = blocks, uint8(packing), uint32(width)
+	f.scale, f.values, f.zeroPoint = values[2], values[3], values[5]
 	return f, nil
 }
 
@@ -309,11 +393,12 @@ type TensorLoader interface {
 	LoadTensor(ctx context.Context, progress func(done, total int64)) (AnyTensor, error)
 }
 
-// quantizedFields is a record in the form the rules read: the integer fields, and the tensor
-// fields as they are held (a tensor, a *LeaseRef, a handle, or anything else).
+// quantizedFields is a record in the form the rules read: the integer fields after rule 0 (blocks
+// nil for Null), and the tensor fields as they are held (a tensor, a *LeaseRef, a handle, or
+// anything else).
 type quantizedFields struct {
-	axis                     *uint8
-	blockSize, width         uint32
+	blocks                   []uint32
+	width                    uint32
 	packing                  uint8
 	scale, values, zeroPoint any
 }
@@ -324,10 +409,16 @@ func (q *QuantizedTensor) fields() (quantizedFields, error) {
 	if wire := q.wireFields(); wire != nil {
 		return quantizedFieldsOf(wire)
 	}
-	f := quantizedFields{axis: q.Axis, blockSize: q.BlockSize, width: q.Width, packing: q.Packing,
-		values: q.Values, zeroPoint: q.ZeroPoint}
+	f := quantizedFields{blocks: q.Blocks, width: q.Width, packing: q.Packing}
+	// A nil field is Null, not a nil interface inside an any.
 	if q.Scale != nil {
 		f.scale = q.Scale
+	}
+	if q.Values != nil {
+		f.values = q.Values
+	}
+	if q.ZeroPoint != nil {
+		f.zeroPoint = q.ZeroPoint
 	}
 	return f, nil
 }
@@ -356,52 +447,53 @@ type fieldShape struct {
 func (s fieldShape) text() string { return TensorType{Element: s.element, Sizes: s.shape}.String() }
 
 // shapeOf is the element and shape of a field, from the tensor or from its head: nil for a Null
-// field, and the name of anything else that is not a tensor.
-func shapeOf(field any) (*fieldShape, string) {
+// field, the descriptor of a ragged value as its name, and other for anything else that is not a
+// tensor, which has no name that is the same in every library.
+func shapeOf(field any) (shape *fieldShape, named string, other bool) {
 	switch v := field.(type) {
 	case nil:
-		return nil, ""
+		return nil, "", false
 	case AnyTensor:
 		if v.isNil() {
-			return nil, ""
+			return nil, "", false
 		}
 		d := v.Type()
-		return &fieldShape{d.Element, d.Sizes}, ""
+		return &fieldShape{d.Element, d.Sizes}, "", false
 	case AnyRaggedTensor:
 		// A ragged value is named by its descriptor, never taken for its values tensor
 		// (docs/tensor-ragged.md, "Inside other values").
 		if v.isNil() {
-			return nil, ""
+			return nil, "", false
 		}
-		return nil, v.Type().String()
+		return nil, v.Type().String(), false
 	case *LeaseRef:
 		if v == nil || v.Head == nil {
-			return nil, ""
+			return nil, "", false
 		}
 		return headShape(v.Head)
 	case *TensorHead:
 		if v == nil {
-			return nil, ""
+			return nil, "", false
 		}
 		return headShape(v)
 	case TensorLoader:
 		if rv := reflect.ValueOf(v); rv.Kind() == reflect.Pointer && rv.IsNil() {
-			return nil, ""
+			return nil, "", false
 		}
 		if head := v.Head(); head != nil {
 			return headShape(head)
 		}
 	}
-	return nil, fmt.Sprintf("%T", field)
+	return nil, "", true
 }
 
 // headShape is the shape of a field that is a head: its tensor's, or for the head of a ragged
 // value its ragged descriptor as the name of something that is not a tensor.
-func headShape(head *TensorHead) (*fieldShape, string) {
+func headShape(head *TensorHead) (*fieldShape, string, bool) {
 	if head.Ragged != nil {
-		return nil, head.Ragged.Descriptor.String()
+		return nil, head.Ragged.Descriptor.String(), false
 	}
-	return &fieldShape{head.Element, head.Shape}, ""
+	return &fieldShape{head.Element, head.Shape}, "", false
 }
 
 func sameShape(a, b []int) bool {
@@ -424,93 +516,106 @@ func shapeText(shape []int) string {
 	return "[" + strings.Join(parts, ",") + "]"
 }
 
+// scaleElements is the element types Scale may have (rule 3 of "Validation").
+var scaleElements = map[TruIdentifier]bool{TruFloat16: true, TruBFloat16: true, TruFloat32: true, TruFloat64: true}
+
+// scaleShapeOf is the shape Scale has for these blocks of the logical shape: every dimension
+// whose block is 0 dropped, and ceil(D[d] / Blocks[d]) in each that is left. Nil blocks give
+// rank 0. blocks has one item per dimension of logical.
+func scaleShapeOf(logical []int, blocks []uint32) []int {
+	shape := []int{}
+	for d, block := range blocks {
+		if block != 0 {
+			shape = append(shape, int((uint64(logical[d])+uint64(block)-1)/uint64(block)))
+		}
+	}
+	return shape
+}
+
+// blocksText is Blocks as the messages write it: null, or a list with no spaces.
+func blocksText(blocks []uint32) string {
+	if blocks == nil {
+		return "null"
+	}
+	parts := make([]string, len(blocks))
+	for i, block := range blocks {
+		parts[i] = strconv.FormatUint(uint64(block), 10)
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
 // validate checks the fields by rules 1 to 5 of "Validation", in their order, from the element
 // types and shapes alone; rule 0 was checked when the fields were read.
 func (f quantizedFields) validate() error {
 	// Rule 1: the element of Values.
-	values, other := shapeOf(f.values)
-	if other != "" {
-		return quantizedFail("`Values` must be a tensor of a quantized element type, not %s.", other)
-	}
-	if values == nil {
+	values, named, other := shapeOf(f.values)
+	switch {
+	case other:
+		return quantizedFail("`Values` must be a tensor of a quantized element type.")
+	case named != "":
+		return quantizedFail("`Values` must be a tensor of a quantized element type, not %s.", named)
+	case values == nil:
 		return quantizedFail("`Values` must be a tensor of a quantized element type, not Null.")
-	}
-	if !quantizedElements[values.element] {
+	case !quantizedElements[values.element]:
 		return quantizedFail("`Values` must be a tensor of a quantized element type, not %s.", values.element)
 	}
 
 	// Rule 2: the packing and the width.
 	known := int(f.packing) < len(packingNames)
-	named := fmt.Sprintf("packing %d", f.packing)
+	packing := fmt.Sprintf("packing %d", f.packing)
 	if known {
-		named = "packing " + packingNames[f.packing]
+		packing = "packing " + packingNames[f.packing]
 	}
 	logical := values.shape
 	if f.packing != 0 {
 		if values.element != TruUInt8 || len(values.shape) == 0 {
-			return quantizedFail("`Values` with %s must be a tensor of UInt8 of rank 1 or more, not %s.", named, values.text())
+			return quantizedFail("`Values` with %s must be a tensor of UInt8 of rank 1 or more, not %s.", packing, values.text())
 		}
 		last := values.shape[len(values.shape)-1]
 		if known {
 			bytes := (uint64(f.width) + 1) / 2
 			if uint64(last) != bytes {
-				return quantizedFail("`Values` with %s and width %d must have %d in its last dimension, not %d.", named, f.width, bytes, last)
+				return quantizedFail("`Values` with %s and width %d must have %d in its last dimension, not %d.", packing, f.width, bytes, last)
 			}
 		} else if f.width == 0 && last != 0 {
-			return quantizedFail("`Width` 0 with %s needs 0 in the last dimension of `Values`, not %d.", named, last)
+			return quantizedFail("`Width` 0 with %s needs 0 in the last dimension of `Values`, not %d.", packing, last)
 		}
 		logical = append(append([]int{}, values.shape[:len(values.shape)-1]...), int(f.width))
 	} else if f.width != 0 {
 		return quantizedFail("`Width` must be 0 without a packing, not %d.", f.width)
 	}
 
-	// Rule 3: a scale, and an axis inside the values.
-	scale, other := shapeOf(f.scale)
-	if other != "" {
-		return quantizedFail("`Scale` must be a tensor of Float32, not %s.", other)
-	}
-	if scale == nil {
+	// Rule 3: a scale of a floating element, and a block for each dimension.
+	const elements = "Float16, BFloat16, Float32 or Float64"
+	scale, named, other := shapeOf(f.scale)
+	switch {
+	case other:
+		return quantizedFail("`Scale` must be a tensor of %s.", elements)
+	case named != "":
+		return quantizedFail("`Scale` must be a tensor of %s, not %s.", elements, named)
+	case scale == nil:
 		return quantizedFail("`Scale` must not be null.")
+	case !scaleElements[scale.element]:
+		return quantizedFail("`Scale` must be a tensor of %s, not %s.", elements, scale.text())
 	}
-	// The field is declared Tensor<Float32>; only a head can say otherwise here.
-	if scale.element != TruFloat32 {
-		return quantizedFail("`Scale` must be a tensor of Float32, not %s.", scale.text())
-	}
-	if f.axis != nil && int(*f.axis) >= len(logical) {
-		return quantizedFail("`Axis` %d is outside values of rank %d.", *f.axis, len(logical))
+	if f.blocks != nil && len(f.blocks) != len(logical) {
+		return quantizedFail("`Blocks` has %d items and the values have rank %d.", len(f.blocks), len(logical))
 	}
 
 	if !known {
 		return nil
 	}
 
-	// Rule 4: the scale has one of the three forms, chosen by its rank and the block size.
-	switch {
-	case len(scale.shape) == 0:
-		if f.axis != nil || f.blockSize != 0 {
-			return quantizedFail("`Scale` of rank 0 must have a null `Axis` and block size 0.")
-		}
-	case f.axis == nil:
-		return quantizedFail("`Scale` of rank %d needs an `Axis`.", len(scale.shape))
-	case f.blockSize == 0:
-		axis := int(*f.axis)
-		if len(scale.shape) != 1 || scale.shape[0] != logical[axis] {
-			return quantizedFail("`Scale` is %s and the values have %d along axis %d.", scale.text(), logical[axis], axis)
-		}
-	default:
-		axis := int(*f.axis)
-		needed := append([]int{}, logical...)
-		needed[axis] = int((uint64(logical[axis]) + uint64(f.blockSize) - 1) / uint64(f.blockSize))
-		if !sameShape(scale.shape, needed) {
-			return quantizedFail("`Scale` is %s; block size %d on axis %d of %s needs %s.", scale.text(), f.blockSize,
-				axis, shapeText(logical), shapeText(needed))
-		}
+	// Rule 4: one scale per block.
+	if needed := scaleShapeOf(logical, f.blocks); !sameShape(scale.shape, needed) {
+		return quantizedFail("`Scale` is %s; blocks %s of %s need %s.", scale.text(), blocksText(f.blocks),
+			shapeText(logical), shapeText(needed))
 	}
 
 	// Rule 5: the zero point.
-	zeroPoint, other := shapeOf(f.zeroPoint)
+	zeroPoint, named, other := shapeOf(f.zeroPoint)
 	if f.packing == QuantizedPackingFloat4E2M1 {
-		if zeroPoint != nil || other != "" {
+		if zeroPoint != nil || named != "" || other {
 			return quantizedFail("`ZeroPoint` must be null with packing Float4E2M1.")
 		}
 		return nil
@@ -522,7 +627,7 @@ func (f quantizedFields) validate() error {
 	case QuantizedPackingUInt4:
 		element = TruUInt8
 	}
-	if other != "" || (zeroPoint != nil && (zeroPoint.element != element || !sameShape(zeroPoint.shape, scale.shape))) {
+	if other || named != "" || (zeroPoint != nil && (zeroPoint.element != element || !sameShape(zeroPoint.shape, scale.shape))) {
 		return quantizedFail("`ZeroPoint` must be null or a tensor of %s with shape %s.", element, shapeText(scale.shape))
 	}
 	return nil
@@ -530,7 +635,8 @@ func (f quantizedFields) validate() error {
 
 // Validate checks the record by the rules of "Validation" (docs/tensor-quantized.md), in their
 // order, from the element types and shapes alone: no element is read. Rule 0 reads the integer
-// fields of a decoded record as they were sent (see QuantizedTensor). For a packing code this
+// fields of a decoded record as they were sent, and goes by the type they were sent as before
+// their value (see QuantizedTensor). For a packing code this
 // library does not know, the check is reduced to rule 1, Values of UInt8 with rank 1 or more,
 // Width 0 only for an empty last dimension, and rule 3. It returns a *QuantizedTensorError with
 // the message of the first rule that fails.
@@ -618,16 +724,8 @@ func QuantizedTensorFromLeased(ctx context.Context, record *LeasedRecord) (*Quan
 			return nil, err
 		}
 	}
-	out := &QuantizedTensor{Axis: f.axis, BlockSize: f.blockSize, Packing: f.packing, Width: f.width,
-		Values: loaded[1], ZeroPoint: loaded[2]}
-	if loaded[0] != nil {
-		scale, ok := loaded[0].(*Tensor[float32])
-		if !ok {
-			return nil, quantizedFail("`Scale` must be a tensor of Float32, not %s.", loaded[0])
-		}
-		out.Scale = scale
-	}
-	return out, nil
+	return &QuantizedTensor{Blocks: f.blocks, Packing: f.packing, Width: f.width,
+		Scale: loaded[0], Values: loaded[1], ZeroPoint: loaded[2]}, nil
 }
 
 // resolved is a record that keeps its fields as they were decoded, and passed the rules, as a
@@ -637,7 +735,7 @@ func (q *QuantizedTensor) resolved() (*QuantizedTensor, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := &QuantizedTensor{Axis: f.axis, BlockSize: f.blockSize, Packing: f.packing, Width: f.width}
+	out := &QuantizedTensor{Blocks: f.blocks, Packing: f.packing, Width: f.width}
 	names := []string{"Scale", "Values", "ZeroPoint"}
 	for i, field := range []any{f.scale, f.values, f.zeroPoint} {
 		if field == nil {
@@ -649,11 +747,7 @@ func (q *QuantizedTensor) resolved() (*QuantizedTensor, error) {
 		}
 		switch i {
 		case 0:
-			scale, ok := t.(*Tensor[float32])
-			if !ok {
-				return nil, quantizedFail("`Scale` must be a tensor of Float32, not %s.", t)
-			}
-			out.Scale = scale
+			out.Scale = t
 		case 1:
 			out.Values = t
 		case 2:
@@ -680,11 +774,16 @@ func quantizedNumbers(t AnyTensor) func(int) float64 {
 		return func(i int) float64 { return float64(v.Data[i].Float32()) }
 	case *Tensor[Float8E5M2]:
 		return func(i int) float64 { return float64(v.Data[i].Float32()) }
+	case *Tensor[Float16]:
+		return func(i int) float64 { return float64(v.Data[i].Float32()) }
+	case *Tensor[BFloat16]:
+		return func(i int) float64 { return float64(v.Data[i].Float32()) }
 	case *Tensor[float32]:
 		return func(i int) float64 { return float64(v.Data[i]) }
+	case *Tensor[float64]:
+		return func(i int) float64 { return v.Data[i] }
 	}
-	// Validate admits no other element type for Values, ZeroPoint or Scale.
-	panic(fmt.Sprintf("esiur: %s has no quantized elements", t))
+	return nil
 }
 
 // float4E2M1 is the value of an OCP MX FP4 (E2M1) code: 1 sign bit, 2 exponent bits with bias 1,
@@ -702,12 +801,13 @@ func float4E2M1(code byte) float64 {
 }
 
 // Dequantize is the real values, (Values[i] - ZeroPoint[j]) × Scale[j], as a Float32 tensor of
-// the logical shape (docs/tensor-quantized.md, "Dequantization"). It is evaluated in one order, so
-// the bits are those of every library: value and zero point widened to float64 and subtracted
-// (exact), multiplied by the scale widened to float64 (one rounding), and the product rounded once
-// to float32, nearest even. Packed 4-bit values are unpacked first. It validates the record
-// first, and refuses a packing code this library does not know with "Packing 9 is not known
-// here."
+// the logical shape (docs/tensor-quantized.md, "Dequantization"), whatever the element of Scale.
+// j is i without the dimensions whose block is 0, and with floor(i[d] / Blocks[d]) in each of the
+// others. It is evaluated in one order, so the bits are those of every library: value and zero
+// point widened to float64 and subtracted (exact), multiplied by the scale widened to float64
+// (exact for all four scale elements; one rounding), and the product rounded once to float32,
+// nearest even. Packed 4-bit values are unpacked first. It validates the record first, and
+// refuses a packing code this library does not know with "Packing 9 is not known here."
 func (q *QuantizedTensor) Dequantize() (*Tensor[float32], error) {
 	if err := q.Validate(); err != nil {
 		return nil, err
@@ -746,7 +846,10 @@ func (q *QuantizedTensor) Dequantize() (*Tensor[float32], error) {
 	if q.Packing == 0 {
 		valueAt = quantizedNumbers(q.Values)
 	} else {
-		packed := q.Values.(*Tensor[uint8]).Data
+		packed, ok := q.Values.(*Tensor[uint8])
+		if !ok {
+			return nil, fmt.Errorf("QuantizedTensor `Values` is %T, not a *Tensor[uint8].", q.Values)
+		}
 		rowBytes := (width + 1) / 2
 		var decode func(byte) float64
 		switch q.Packing {
@@ -759,7 +862,7 @@ func (q *QuantizedTensor) Dequantize() (*Tensor[float32], error) {
 		}
 		valueAt = func(index int) float64 {
 			row, column := index/width, index%width
-			b := packed[row*rowBytes+column/2]
+			b := packed.Data[row*rowBytes+column/2]
 			if column&1 == 1 {
 				return decode(b >> 4)
 			}
@@ -771,37 +874,37 @@ func (q *QuantizedTensor) Dequantize() (*Tensor[float32], error) {
 	if q.ZeroPoint != nil && !q.ZeroPoint.isNil() {
 		zeroAt = quantizedNumbers(q.ZeroPoint)
 	}
+	// Validate admits no other element type; a tensor type of the caller's own that is not a
+	// *Tensor of one is refused here.
+	for name, reader := range map[string]func(int) float64{"Values": valueAt, "Scale": scaleAt, "ZeroPoint": zeroAt} {
+		if reader == nil {
+			return nil, fmt.Errorf("QuantizedTensor `%s` has no elements this library reads.", name)
+		}
+	}
 
-	// Strides of the logical shape and of the scale, for j from i.
-	rank := len(logical)
-	strides := make([]int, rank)
-	for d, stride := rank-1, 1; d >= 0; d-- {
-		strides[d] = stride
-		stride *= logical[d]
-	}
-	scaleShape := q.Scale.Shape
-	scaleStrides := make([]int, len(scaleShape))
-	for d, stride := len(scaleShape)-1, 1; d >= 0; d-- {
-		scaleStrides[d] = stride
-		stride *= scaleShape[d]
-	}
-	blockSize := int(q.BlockSize)
-	scaleIndex := func(index int) int {
-		if len(scaleShape) == 0 {
-			return 0 // per tensor
+	// j from i: the dimensions whose block is 0 dropped, floor(i[d] / Blocks[d]) in the others.
+	type keptDimension struct{ stride, size, block, scaleStride int }
+	var kept []keptDimension
+	if q.Blocks != nil {
+		rank := len(logical)
+		strides := make([]int, rank)
+		for d, stride := rank-1, 1; d >= 0; d-- {
+			strides[d] = stride
+			stride *= logical[d]
 		}
-		axis := int(*q.Axis)
-		along := index / strides[axis] % logical[axis]
-		if blockSize == 0 {
-			return along // per axis
-		}
-		j := 0 // blocked: i with i[Axis] replaced by floor(i[Axis] / BlockSize)
-		for d := 0; d < rank; d++ {
-			at := index / strides[d] % logical[d]
-			if d == axis {
-				at /= blockSize
+		for d, stride := rank-1, 1; d >= 0; d-- {
+			block := int(q.Blocks[d])
+			if block == 0 {
+				continue
 			}
-			j += at * scaleStrides[d]
+			kept = append(kept, keptDimension{strides[d], logical[d], block, stride})
+			stride *= int((uint64(logical[d]) + uint64(block) - 1) / uint64(block))
+		}
+	}
+	scaleIndex := func(index int) int {
+		j := 0
+		for _, k := range kept {
+			j += index / k.stride % k.size / k.block * k.scaleStride
 		}
 		return j
 	}

@@ -1108,8 +1108,10 @@ func TestTheIdleDeadlineStartsAgainWithEachReadAndStopsWhileAReadWaitsOrACallNam
 
 	// So does a call in progress that names it as a return to owner.
 	done := pair.server.leases.nameInCall(ids)
-	if pair.server.leases.resolveReturned(id) != data.AnyTensor(tensor) {
-		t.Fatal("a return to owner is not the owner's tensor")
+	// A result lease is a copy by default: the node gets the leased tensor back, not the one the
+	// function returned.
+	if returned := pair.server.leases.resolveReturned(id); returned == any(tensor) || data.AsTensor(returned) == nil || !data.TensorsEqual(data.AsTensor(returned), tensor) {
+		t.Fatal("a return to owner is not the leased tensor")
 	}
 	time.Sleep(250 * time.Millisecond)
 	if !pair.server.leases.ownsLease(id) {
@@ -1177,7 +1179,7 @@ func TestResultLeasesAreRefusedPastTheOwnersBounds(t *testing.T) {
 }
 
 func TestLeaseCopiesCopiesATensorWhenItIsLeased(t *testing.T) {
-	pair := startLeasePair(t, ServerConfig{LeaseConfig: LeaseConfig{LeaseCopies: true}}, Config{})
+	pair := startLeasePair(t, ServerConfig{LeaseConfig: LeaseConfig{LeaseCopies: LeaseCopiesAll}}, Config{})
 	tensor := counting(2, 3)
 	ids := register(t, pair.server, nil, tensor)
 	for i := range tensor.Data {
@@ -1201,7 +1203,7 @@ func (c cloneCounting) Clone() data.AnyTensor {
 }
 
 func TestLeaseCopiesCopiesNothingForALeaseTheBoundsRefuse(t *testing.T) {
-	pair := startLeasePair(t, ServerConfig{LeaseConfig: LeaseConfig{LeaseCopies: true}}, Config{})
+	pair := startLeasePair(t, ServerConfig{LeaseConfig: LeaseConfig{LeaseCopies: LeaseCopiesAll}}, Config{})
 	leases := pair.server.leases
 	clones := &atomic.Int32{}
 	tensor := cloneCounting{counting(8, 8), clones} // 256 bytes
@@ -1439,7 +1441,7 @@ func TestTheLeaseSettingsHaveTheDefaultsOfTheDocument(t *testing.T) {
 	want := LeaseSettings{
 		MaximumArgumentLoad: 256 << 20, MaximumResultLoad: 256 << 20, MaximumLeasedBytes: 256 << 20,
 		MaximumLeases: 1024, LeaseIdleTimeout: 60 * time.Second, MaximumPendingLeaseReads: 64,
-		LeaseCopies: false, LeaseReadWindow: 4, LeaseStallTimeout: 30 * time.Second,
+		LeaseCopies: LeaseCopiesResults, LeaseReadWindow: 4, LeaseStallTimeout: 30 * time.Second,
 	}
 	if defaults != want || DefaultLeaseSettings() != want {
 		t.Fatalf("the defaults are %+v", defaults)

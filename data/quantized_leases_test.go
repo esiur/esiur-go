@@ -42,7 +42,7 @@ func (l *servedLease) LoadTensor(ctx context.Context, progress func(done, total 
 	return tensor, err
 }
 
-var quantizedFieldNames = []string{"Axis", "BlockSize", "Packing", "Scale", "Values", "Width", "ZeroPoint"}
+var quantizedFieldNames = []string{"Blocks", "Packing", "Scale", "Values", "Width", "ZeroPoint"}
 
 func TestQuantizedTensorFromLeasedOfTheFixture(t *testing.T) {
 	f := loadLeaseFixture(t)
@@ -85,7 +85,7 @@ func TestQuantizedTensorFromLeasedOfTheFixture(t *testing.T) {
 				value = read.Value
 			}
 			record, ok := value.(*data.LeasedRecord)
-			if !ok || record.Definition.ID != data.QuantizedTensorTypeDefID || len(record.Values) != 7 {
+			if !ok || record.Definition.ID != data.QuantizedTensorTypeDefID || len(record.Values) != 6 {
 				t.Fatalf("read as %#v", value)
 			}
 			// The record is checked from its heads' descriptors.
@@ -121,7 +121,7 @@ func TestQuantizedTensorFromLeasedOfTheFixture(t *testing.T) {
 				t.Fatalf("loaded %v", loads)
 			}
 			// Each loaded field is the tensor served; the inline fields are unchanged.
-			got := []any{whole.Axis, whole.BlockSize, whole.Packing, whole.Scale, whole.Values, whole.Width, whole.ZeroPoint}
+			got := []any{whole.Blocks, whole.Packing, whole.Scale, whole.Values, whole.Width, whole.ZeroPoint}
 			for i, name := range quantizedFieldNames {
 				if handle, ok := handles[name]; ok {
 					if tensor := data.AsTensor(got[i]); tensor == nil || !data.TensorsEqual(tensor, handle.served) {
@@ -137,6 +137,10 @@ func TestQuantizedTensorFromLeasedOfTheFixture(t *testing.T) {
 					}
 				case data.AnyTensor:
 					if tensor := data.AsTensor(got[i]); tensor == nil || !bytes.Equal(tensor.Bytes(), want.Bytes()) || !tensor.Type().Match(want.Type()) {
+						t.Fatalf("%s is %v, want %v", name, got[i], want)
+					}
+				case []uint32:
+					if !reflect.DeepEqual(got[i], want) {
 						t.Fatalf("%s is %v, want %v", name, got[i], want)
 					}
 				default:
@@ -156,7 +160,7 @@ func TestQuantizedTensorFromLeasedOfTheFixture(t *testing.T) {
 			// A record that fails the rules loads nothing: validate runs before any load.
 			loads = nil
 			broken := &data.LeasedRecord{Definition: record.Definition, Values: append([]any{}, fields...)}
-			broken.Values[5] = uint32(3) // Width without a packing
+			broken.Values[4] = uint32(3) // Width without a packing
 			_, err = data.QuantizedTensorFromLeased(context.Background(), broken)
 			var refusal *data.QuantizedTensorError
 			if !errors.As(err, &refusal) || err.Error() != "QuantizedTensor `Width` must be 0 without a packing, not 3." || len(loads) != 0 {
@@ -166,28 +170,44 @@ func TestQuantizedTensorFromLeasedOfTheFixture(t *testing.T) {
 	}
 }
 
-// The rules read a head's element type: a Scale head of another element than Float32 is refused
-// before anything is loaded.
+// The rules read a head's element type: a Scale head of another element than the four floating
+// ones is refused before anything is loaded, and a Float64 scale head is taken.
 func TestQuantizedValidationReadsTheHeads(t *testing.T) {
 	def, _ := data.WellKnownByID(data.QuantizedTensorTypeDefID)
 	head := func(element data.TruIdentifier, shape ...int) *data.LeaseRef {
 		return must(data.NewLeaseRef(2, must(data.NewTensorHead(element, shape...))))
 	}
 	scale := data.MustTensor([]int{}, []float32{0.25})
+	for _, element := range []data.TruIdentifier{data.TruFloat16, data.TruBFloat16, data.TruFloat32, data.TruFloat64} {
+		values := []any{data.QuantizedPerAxis(2, 0), uint8(0), head(element, 2), head(data.TruInt8, 2, 3), uint32(0), nil}
+		if err := data.ValidateQuantized(&data.LeasedRecord{Definition: def.Definition, Values: values}); err != nil {
+			t.Errorf("a %s scale head: %v", element, err)
+		}
+	}
 	cases := map[string]struct {
 		values  []any
 		message string
 	}{
-		"a Float64 scale head": {[]any{nil, uint32(0), uint8(0), head(data.TruFloat64, 2), head(data.TruInt8, 2, 3), uint32(0), nil},
-			"QuantizedTensor `Scale` must be a tensor of Float32, not Tensor<Float64>[2]."},
-		"a Float32 values head": {[]any{nil, uint32(0), uint8(0), scale, head(data.TruFloat32, 4), uint32(0), nil},
+		"an Int8 scale head": {[]any{nil, uint8(0), head(data.TruInt8, 2), head(data.TruInt8, 2, 3), uint32(0), nil},
+			"QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, not Tensor<Int8>[2]."},
+		"a Float32 values head": {[]any{nil, uint8(0), scale, head(data.TruFloat32, 4), uint32(0), nil},
 			"QuantizedTensor `Values` must be a tensor of a quantized element type, not Float32."},
-		"a packed head of the wrong width": {[]any{nil, uint32(0), uint8(1), scale, head(data.TruUInt8, 2, 3), uint32(7), nil},
+		"a packed head of the wrong width": {[]any{nil, uint8(1), scale, head(data.TruUInt8, 2, 3), uint32(7), nil},
 			"QuantizedTensor `Values` with packing Int4 and width 7 must have 4 in its last dimension, not 3."},
-		"a values head per axis": {[]any{uint8(0), uint32(0), uint8(0), head(data.TruFloat32, 3), head(data.TruInt8, 4, 2), uint32(0), nil},
-			"QuantizedTensor `Scale` is Tensor<Float32>[3] and the values have 4 along axis 0."},
-		"a string for values": {[]any{nil, uint32(0), uint8(0), scale, "weights", uint32(0), nil},
-			"QuantizedTensor `Values` must be a tensor of a quantized element type, not string."},
+		"a values head per axis": {[]any{[]uint32{1, 0}, uint8(0), head(data.TruFloat32, 3), head(data.TruInt8, 4, 2), uint32(0), nil},
+			"QuantizedTensor `Scale` is Tensor<Float32>[3]; blocks [1,0] of [4,2] need [4]."},
+		"a Float64 scale head in blocks": {[]any{[]uint32{2, 3}, uint8(0), head(data.TruFloat64, 4, 2), head(data.TruInt8, 4, 6), uint32(0), nil},
+			"QuantizedTensor `Scale` is Tensor<Float64>[4,2]; blocks [2,3] of [4,6] need [2,2]."},
+		"a string for values": {[]any{nil, uint8(0), scale, "weights", uint32(0), nil},
+			"QuantizedTensor `Values` must be a tensor of a quantized element type."},
+		"a number for the scale": {[]any{nil, uint8(0), 0.25, head(data.TruInt8, 4), uint32(0), nil},
+			"QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64."},
+		"a float for the packing": {[]any{nil, float32(1), scale, head(data.TruUInt8, 2, 2), uint32(3), nil},
+			"QuantizedTensor `Packing` must be an integer from 0 to 255."},
+		"a plain list for the blocks": {[]any{[]any{uint8(1), uint8(0)}, uint8(0), head(data.TruFloat32, 2), head(data.TruInt8, 2, 3), uint32(0), nil},
+			"QuantizedTensor `Blocks` must be null or a list of integers from 0 to 4294967295."},
+		"too many blocks": {[]any{[]uint32{1, 0, 0}, uint8(0), head(data.TruFloat32, 2), head(data.TruInt8, 2, 3), uint32(0), nil},
+			"QuantizedTensor `Blocks` has 3 items and the values have rank 2."},
 	}
 	for name, c := range cases {
 		err := data.ValidateQuantized(&data.LeasedRecord{Definition: def.Definition, Values: c.values})

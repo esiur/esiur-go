@@ -158,7 +158,11 @@ if handle, ok := result.(*ep.TensorLease[float32]); ok {
 of leased arguments per connection and a caller `MaximumResultLoad` (256 MiB) per result
 (`ep.LeaseConfig` in `ep.Config`); `Signature.MaximumBytes` bounds one argument, refused before any
 read. A handle belongs to the session it came from, and a result handle that is never released
-ends after `LeaseIdleTimeout` (60 s) on the node. Events are not leased: an event whose argument a
+ends after `LeaseIdleTimeout` (60 s) on the node. A lease is a snapshot: every read of it gives
+the bytes the tensor had when it was leased. `LeaseConfig.LeaseCopies` says how the owner keeps
+that: `ep.LeaseCopiesResults` (the zero value) copies a result when it is leased and serves an
+argument by reference, `ep.LeaseCopiesAll` copies arguments too, and `ep.LeaseCopiesNone` copies
+nothing, for a node whose functions return tensors nothing else can change. Events are not leased: an event whose argument a
 subscriber's limits refuse is skipped for that subscriber (`Connection.OnEventRefused`).
 
 ### FP8 and quantized tensors
@@ -171,9 +175,12 @@ largest finite value. `Float8E4M3From(float32)` uses the default rule and `.Floa
 exactly; the E5M2 functions are named alike.
 
 `data.QuantizedTensor` holds quantized values (`int8`, `uint8`, `int16`, `uint16`, `int32` or FP8,
-or 4-bit values packed two to a byte) with their `float32` scale, zero point, axis and block size:
-per tensor, per axis or blocked, the forms of ONNX `QuantizeLinear` and PyTorch. Every Esiur
-library has it built in. It is checked where it meets a member (`Validate`), and `Dequantize`
+or 4-bit values packed two to a byte) with their scale (a tensor of `Float16`, `BFloat16`,
+`float32` or `float64`), zero point and `Blocks`, one block size per dimension: `nil` per tensor,
+`data.QuantizedPerAxis(rank, axis)` per axis, `data.QuantizedBlocked(rank, axis, blockSize)`
+blocked along one axis, or any list such as `[]uint32{128, 128}` for blocks in several
+dimensions. These are the forms of ONNX `QuantizeLinear` and PyTorch, and block-wise FP8 weights.
+Every Esiur library has it built in. It is checked where it meets a member (`Validate`), and `Dequantize`
 gives a `*data.Tensor[float32]`. A record received under the handle API, a `*data.LeasedRecord`,
 is made whole with `data.QuantizedTensorFromLeased(ctx, record)`.
 

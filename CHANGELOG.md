@@ -35,12 +35,21 @@
   before any read. A pure client with no warehouse serves the leases of its arguments.
 - **Settings**, in `ep.LeaseConfig`, embedded in `ep.Config`: `MaximumArgumentLoad`,
   `MaximumResultLoad` and `MaximumLeasedBytes` (256 MiB each), `MaximumLeases` (1024),
-  `LeaseIdleTimeout` (60 s), `MaximumPendingLeaseReads` (64), `LeaseCopies` (false),
+  `LeaseIdleTimeout` (60 s), `MaximumPendingLeaseReads` (64), `LeaseCopies` (`LeaseCopiesResults`),
   `LeaseReadWindow` (4) and `LeaseStallTimeout` (30 s). In a `Config` 0 is the default and a
   negative value no bound (or never); `Connection.LeaseSettings` and `SetLeaseSettings` read and
   change what a connection applies, where 0 is no bound. `Warehouse.SetMaximumLeasedBytes` (0, no
   bound) bounds the process. `Config.InlineTensorLimit` now applies to arguments and results, on
   clients as on nodes.
+- **A lease is a snapshot** (`docs/pre-freeze-changes.md` of esiur-ts). Every read of a lease
+  gives the bytes the tensor had when it was leased. `LeaseConfig.LeaseCopies` and
+  `LeaseSettings.LeaseCopies` are an `ep.LeaseCopies`, no longer a `bool`: `LeaseCopiesResults`
+  (the zero value and the default) copies a result lease when it is registered and serves an
+  argument lease by reference, `LeaseCopiesAll` copies both, and `LeaseCopiesNone` copies neither.
+  **Breaking:** `LeaseCopies: true` becomes `LeaseCopies: ep.LeaseCopiesAll`. A configuration
+  that left the field out served every lease by reference and now copies result leases; set
+  `ep.LeaseCopiesNone` to keep the old behaviour, on a node whose functions return tensors that
+  nothing else can change. A node that gets its own result lease back gets the leased copy.
 - **Events above the limits are refused on the sender.** An event argument the peer's limits
   refuse skips that connection, is reported to `Connection.OnEventRefused` and counted in
   `Metrics().RefusedEvents`; the other subscribers receive it and the receiver no longer closes the
@@ -65,10 +74,18 @@
   `0xFFFFFFFFFFFFFFFF` are reserved for definitions built into every library
   (`data.IsWellKnownTypeDefID`, `data.WellKnownByID`); `data.QuantizedTensor` is
   `0xFFFFFFFFFFFFFF01`, a record of the quantized values and their parameters with the fields
-  `Axis *uint8`, `BlockSize uint32`, `Packing uint8` (`QuantizedPackingInt4`, `UInt4`,
-  `Float4E2M1`), `Scale *Tensor[float32]`, `Values AnyTensor`, `Width uint32` and `ZeroPoint
-  AnyTensor`. It covers per-tensor, per-axis and blocked quantization and 4-bit values packed two
-  to a byte. `data.T.QuantizedTensor` declares a member of it, and `TruOf` maps `QuantizedTensor`
+  `Blocks []uint32`, `Packing uint8` (`QuantizedPackingInt4`, `UInt4`, `Float4E2M1`), `Scale
+  AnyTensor`, `Values AnyTensor`, `Width uint32` and `ZeroPoint AnyTensor`. `Blocks` holds one
+  block size per dimension (0 where one scale covers the dimension) and is `nil` per tensor;
+  `data.QuantizedPerAxis(rank, axis)` and `data.QuantizedBlocked(rank, axis, blockSize)` give the
+  per-axis and blocked forms, and a list such as `[]uint32{128, 128}` blocks in several
+  dimensions. `Scale` is a tensor of `Float16`, `BFloat16`, `Float32` or `Float64`. It also covers
+  4-bit values packed two to a byte. **Breaking for previews** (`docs/pre-freeze-changes.md` of
+  esiur-ts): `Blocks` replaces `Axis *uint8` and `BlockSize uint32`, `Scale` was a
+  `*Tensor[float32]`, and the definition has six fields and a new signature, so a peer with the
+  seven-field record cannot exchange it. `Axis: &a` becomes `Blocks: data.QuantizedPerAxis(rank,
+  a)`, and `Axis: &a, BlockSize: b` becomes `Blocks: data.QuantizedBlocked(rank, a, b)`.
+  `data.T.QuantizedTensor` declares a member of it, and `TruOf` maps `QuantizedTensor`
   and `*QuantizedTensor` (nullable) to it. It is the first record this library decodes from a .NET
   or esiur-ts peer: the definition is built in, so a connection with no registry composes, decodes
   and leases it. It is written as `LocalType64`, is never fetched, and `TypeDefById` answers it
@@ -76,10 +93,17 @@
   definition a peer sends for an id in the range is refused, and so are `RemoteType64` with such
   an id and an id with no built-in definition. `Add` and `RegisterRecord` refuse an id in the
   range and the name `Esiur.QuantizedTensor`.
-- **Rule 0 of `QuantizedTensor` validation.** `Axis`, `BlockSize`, `Packing` and `Width` are
-  judged by value before the other rules: any integer type in its declared range passes, and
-  anything else is refused with ``QuantizedTensor `Packing` must be an integer from 0 to 255, not
-  300.`` and the like. The fixture gains `quantizedFields` (9 entries, 1019 in all). A record whose integer fields were sent as other types used to fail to parse or to be read as 0; it now decodes, keeps its fields as decoded (composed back unchanged), and is refused with the rule's message.
+- **Rule 0 of `QuantizedTensor` validation.** `Packing`, `Width` and `Blocks` are judged before
+  the other rules, by the type they were sent as and then by value: an integer type of any width
+  in range passes (for `Blocks`, `Null` or a typed list of one), an integer out of range is
+  refused with ``QuantizedTensor `Packing` must be an integer from 0 to 255, not 300.``, and
+  anything else (a float, whatever its value, a decimal, a `Bool`, a string, `Null`, a plain
+  list) with the message with no tail, ``QuantizedTensor `Packing` must be an integer from 0 to
+  255.`` or ``QuantizedTensor `Blocks` must be null or a list of integers from 0 to
+  4294967295.``, the same in every library. A `Values` or `Scale` that is no tensor gets the
+  message with no tail too. Such a record decodes, keeps its fields as decoded, is composed back
+  with the bytes the refused field arrived in, and is refused with the rule's message. The
+  fixture's `quantizedFields` has 29 entries (1197 in all).
 - **Validation at the member boundary.** `(*QuantizedTensor).Validate` checks the shapes and
   element types of the fields, never the elements, and returns a `*data.QuantizedTensorError`
   (which unwraps to a `TensorDeclarationError`) with the rule's message; `data.ValidateQuantized`

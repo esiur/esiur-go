@@ -74,9 +74,9 @@ func TestAGoClientWithoutARegistryExchangesQuantizedTensorsWithAnEsiurTsNode(t *
 	if !ok || leased.Definition.ID != data.QuantizedTensorTypeDefID {
 		t.Fatalf("the handle API answered %#v", v)
 	}
-	handle, ok := leased.Values[4].(*TensorLease[int8])
+	handle, ok := leased.Values[3].(*TensorLease[int8])
 	if !ok || handle.Head().String() != "Tensor<Int8>[64,64]" || handle.LeaseID()&1 != 1 {
-		t.Fatalf("Values is %#v", leased.Values[4])
+		t.Fatalf("Values is %#v", leased.Values[3])
 	}
 	loaded, err := data.QuantizedTensorFromLeased(ctx, leased)
 	must(t, err)
@@ -110,16 +110,16 @@ func recordReport(q *data.QuantizedTensor) map[string]any {
 		}
 		return map[string]any{"type": t.String(), "hex": hex.EncodeToString(t.Bytes())}
 	}
-	var axisValue any
-	if q.Axis != nil {
-		axisValue = float64(*q.Axis)
+	var blocks any
+	if q.Blocks != nil {
+		items := make([]any, len(q.Blocks))
+		for i, block := range q.Blocks {
+			items[i] = float64(block)
+		}
+		blocks = items
 	}
-	var scale data.AnyTensor
-	if q.Scale != nil {
-		scale = q.Scale
-	}
-	return map[string]any{"Axis": axisValue, "BlockSize": float64(q.BlockSize), "Packing": float64(q.Packing),
-		"Scale": tensor(scale), "Values": tensor(q.Values), "Width": float64(q.Width), "ZeroPoint": tensor(q.ZeroPoint)}
+	return map[string]any{"Blocks": blocks, "Packing": float64(q.Packing),
+		"Scale": tensor(q.Scale), "Values": tensor(q.Values), "Width": float64(q.Width), "ZeroPoint": tensor(q.ZeroPoint)}
 }
 
 func TestAnEsiurTsClientExchangesQuantizedTensorsWithAGoNode(t *testing.T) {

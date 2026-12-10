@@ -543,7 +543,7 @@ func TestGetRowsFailsWhenTheWholeStateCannotBeHad(t *testing.T) {
 }
 
 func TestALeaseCopyHeadSharesNoOffsetsWithTheCallersValue(t *testing.T) {
-	pair := startLeasePair(t, ServerConfig{LeaseConfig: LeaseConfig{LeaseCopies: true}}, Config{})
+	pair := startLeasePair(t, ServerConfig{LeaseConfig: LeaseConfig{LeaseCopies: LeaseCopiesAll}}, Config{})
 	x := corpusRows(0, 2, 3)
 	ids, err := pair.server.leases.registerOwnedLeases([]any{x}, nil)
 	must(t, err)
