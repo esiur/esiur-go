@@ -38,9 +38,24 @@
   `LeaseIdleTimeout` (60 s), `MaximumPendingLeaseReads` (64), `LeaseCopies` (`LeaseCopiesResults`),
   `LeaseReadWindow` (4) and `LeaseStallTimeout` (30 s). In a `Config` 0 is the default and a
   negative value no bound (or never); `Connection.LeaseSettings` and `SetLeaseSettings` read and
-  change what a connection applies, where 0 is no bound. `Warehouse.SetMaximumLeasedBytes` (0, no
-  bound) bounds the process. `Config.InlineTensorLimit` now applies to arguments and results, on
-  clients as on nodes.
+  change what a connection applies, where 0 is no bound. `Warehouse.SetMaximumLeasedBytes` bounds
+  the process (1 GiB by default; 0 is no bound). `Config.InlineTensorLimit` now applies to
+  arguments and results, on clients as on nodes.
+- **A process bound on argument loads** (`docs/review-follow-ups.md` of esiur-ts, item 3).
+  `Warehouse.MaximumArgumentLoad`, set with `SetMaximumArgumentLoad` (1 GiB by default,
+  `resource.DefaultProcessMaximumArgumentLoad`; 0 or a negative value is no bound), bounds the
+  leased arguments being loaded or held by the calls in progress on every connection of the
+  warehouse, beside each connection's `MaximumArgumentLoad`; `Warehouse.ArgumentLoad` reads the
+  count. A call alone above it is answered Management `ParserLimitExceeded` before any read (``The
+  leased arguments of the call are N bytes, above maximumArgumentLoad of this process (M).``; a
+  call above both bounds gets the connection's message). A call that fits alone but not beside
+  the others waits, after its connection admitted it and still counted by it, in one queue for
+  all the connections, first come first served, and is answered Management `Timeout` after its
+  connection's `LeaseStallTimeout`, counted once over both waits. A closing connection's calls
+  leave both counts. **Changed default:** the process bound on result leases,
+  `Warehouse.MaximumLeasedBytes`, is 1 GiB by default (`resource.DefaultProcessMaximumLeasedBytes`);
+  it was unset. Call `SetMaximumLeasedBytes(0)` and `SetMaximumArgumentLoad(0)` for no process
+  bound.
 - **A lease is a snapshot** (`docs/pre-freeze-changes.md` of esiur-ts). Every read of a lease
   gives the bytes the tensor had when it was leased. `LeaseConfig.LeaseCopies` and
   `LeaseSettings.LeaseCopies` are an `ep.LeaseCopies`, no longer a `bool`: `LeaseCopiesResults`
@@ -115,6 +130,20 @@
   `*Tensor[float32]` in one evaluation order (binary64, rounded once), and
   `data.QuantizedTensorFromLeased(ctx, record)` makes a `*data.LeasedRecord` taken under the
   handle API whole.
+- **A nested `QuantizedTensor` is checked on receipt** (`docs/review-follow-ups.md` of esiur-ts,
+  item 5; `docs/tensor-quantized.md`, "A record inside another value"). Every record in a received
+  argument, written property, reply, attach reply, `PropertyModified` or event, inside a list, a
+  map value, a tuple or a field of another record at any depth, is validated in the order of the
+  bytes, with the same messages and outcomes as a top-level one; map keys are not walked, and a
+  `QuantizedTensor` is validated, not walked. The parser counts the well-known records it decodes
+  (`data.WellKnownRecordsDecoded`, `CallRequestRead.WellKnown`, `LeasedReplyRead.WellKnown`), and a
+  value is walked only when the count changed while its message was decoded.
+  `data.ValidateQuantizedNested` walks a value and `data.ValidateQuantizedReceived(value, nested)`
+  is the check on receipt; `ValidateQuantized` stays the top-level check on send, so a function
+  that returns a nested record that breaks a rule is not refused by its node, and the caller fails
+  the reply. A node no longer passes such a record in an argument to its function. The fixture's
+  `quantizedRejects` has 32 entries: `nested-in-list`, `nested-in-map`, `nested-in-tuple` and
+  `nested-in-record` (1200 in all).
 - **Breaking for previews.** An earlier preview such as v0.2.0-rc.1 rejects a tensor of `0x1A` or
   `0x1B` and cannot decode TypeDef `0xFFFFFFFFFFFFFF01`.
 - **Received tensors decode in one copy** (workstream D of `docs/ml-roadmap.md` of esiur-dotnet;

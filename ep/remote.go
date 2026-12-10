@@ -888,6 +888,7 @@ func (c *Connection) readSnapshot(ctx context.Context, r *RemoteResource, raw []
 	state := make([]snapshotEntry, 0, len(r.typeDef.Properties))
 	for _, p := range r.typeDef.Properties {
 		var parts [3]any
+		decodedBefore := data.WellKnownRecordsDecoded()
 		for k := range parts {
 			// The value of a property is one of the positions where a tensor may arrive
 			// without its elements.
@@ -904,9 +905,9 @@ func (c *Connection) readSnapshot(ctx context.Context, r *RemoteResource, raw []
 		}
 		age, _ := asInt(parts[0])
 		date, _ := parts[1].(time.Time)
-		// A QuantizedTensor that breaks the rules of its own fails the attach of the resource
-		// (docs/tensor-quantized.md, "Validation").
-		if err := data.ValidateQuantized(parts[2]); err != nil {
+		// A QuantizedTensor in the value that breaks the rules of its own fails the attach of the
+		// resource (docs/tensor-quantized.md, "Validation").
+		if err := data.ValidateQuantizedReceived(parts[2], data.WellKnownRecordsDecoded() != decodedBefore); err != nil {
 			return nil, quantizedRefusal(err)
 		}
 		value, err := c.resolveValue(ctx, parts[2])
@@ -1208,6 +1209,7 @@ func (c *Connection) resolveResource(ctx context.Context, id uint32) (*RemoteRes
 // resources are attached first, and nothing overtakes a notification still waiting for that,
 // so listeners see changes in the order the peer made them.
 func (c *Connection) resourceNotification(action uint8, tdu *data.ParsedTdu) error {
+	decodedBefore := data.WellKnownRecordsDecoded()
 	values, valueErr, err := c.decodeNotification(action, tdu)
 	if err != nil {
 		return err
@@ -1223,8 +1225,15 @@ func (c *Connection) resourceNotification(action uint8, tdu *data.ParsedTdu) err
 		c.inOrder(false, func() { c.dropNotification(action, values, valueErr) })
 		return nil
 	}
-	if !hasRemoteReference(values) {
-		c.inOrder(false, func() { c.applyNotification(action, values) })
+	// A QuantizedTensor in the value that breaks the rules of its own, at any depth, is checked
+	// here, before references are resolved; the notification is dropped in its turn
+	// (docs/tensor-quantized.md, "Validation"). A region is a tensor and is not checked.
+	var refused error
+	if action != packet.PropertyRegionModified && len(values) > 5 {
+		refused = data.ValidateQuantizedReceived(values[5], data.WellKnownRecordsDecoded() != decodedBefore)
+	}
+	if refused != nil || !hasRemoteReference(values) {
+		c.inOrder(false, func() { c.applyNotification(action, values, refused) })
 		return nil
 	}
 	c.inOrder(true, func() {
@@ -1234,7 +1243,7 @@ func (c *Connection) resourceNotification(action uint8, tdu *data.ParsedTdu) err
 			c.Close()
 			return
 		}
-		c.applyNotification(action, resolved)
+		c.applyNotification(action, resolved, nil)
 	})
 	return nil
 }
@@ -1320,7 +1329,9 @@ func (c *Connection) dropNotification(action uint8, values []any, reason error) 
 	r.requestResynchronizationLocked(index, cursor.Revision)
 }
 
-func (c *Connection) applyNotification(action uint8, value any) {
+// applyNotification applies a decoded notification; refused is why its QuantizedTensor is
+// refused, and the notification dropped, nil when it is not.
+func (c *Connection) applyNotification(action uint8, value any, refused error) {
 	// [instance id, generation, revision, date, member index, value], and for a region
 	// [instance id, generation, revision, date, member index, base age, offset, elements]
 	values := asList(value)
@@ -1336,12 +1347,10 @@ func (c *Connection) applyNotification(action uint8, value any) {
 	date, _ := values[3].(time.Time)
 	// A QuantizedTensor that breaks the rules of its own is dropped: the property keeps its value,
 	// an event is lost, and nothing is asked again, since the node would send the same record
-	// (docs/tensor-quantized.md, "Validation"). A region is a tensor and is not checked.
-	if action != packet.PropertyRegionModified {
-		if err := data.ValidateQuantized(values[5]); err != nil {
-			log.Printf("esiur: dropping notification 0x%02X of resource %d, member %d: %v", action, r.instanceID, index, err)
-			return
-		}
+	// (docs/tensor-quantized.md, "Validation").
+	if refused != nil {
+		log.Printf("esiur: dropping notification 0x%02X of resource %d, member %d: %v", action, r.instanceID, index, refused)
+		return
 	}
 	if action == packet.PropertyModified {
 		r.updateProperty(int(index), values[5], cursor, date)

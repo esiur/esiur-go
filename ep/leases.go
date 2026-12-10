@@ -13,6 +13,7 @@ import (
 	"github.com/esiur/esiur-go/core"
 	"github.com/esiur/esiur-go/data"
 	"github.com/esiur/esiur-go/packet"
+	"github.com/esiur/esiur-go/resource"
 )
 
 // The lease tables of a connection (docs/tensor-arguments.md, "Owner: serving a lease", "Holder:
@@ -211,16 +212,20 @@ type leaseTransfer struct {
 	err      error
 }
 
-// leaseAdmission is argument bytes admitted against MaximumArgumentLoad (docs/tensor-arguments.md,
-// "Node", step 4). They stay admitted until the call ends, when release is called.
+// leaseAdmission is argument bytes admitted against MaximumArgumentLoad of the connection and of
+// the process (docs/tensor-arguments.md, "Node", step 4). They stay admitted until the call ends,
+// when release is called.
 type leaseAdmission struct {
 	tables  *leaseTables
 	session *leaseSession
 	bytes   int64
-	once    sync.Once
+	// warehouse counts the bytes against its MaximumArgumentLoad; nil when nothing does.
+	warehouse *resource.Warehouse
+	once      sync.Once
 }
 
-// release gives the bytes back; the first call only.
+// release gives the bytes back, to the connection and to the process; the first call only. A
+// session that closed gave back all it counted, in both.
 func (a *leaseAdmission) release() {
 	if a == nil {
 		return
@@ -237,6 +242,9 @@ func (a *leaseAdmission) release() {
 			t.admitted = 0
 		}
 		t.admitWaitingLocked()
+		if a.warehouse != nil {
+			a.warehouse.ReleaseArgumentLoad(a.session, a.bytes)
+		}
 	})
 }
 
@@ -245,11 +253,16 @@ type admissionResult struct {
 	err       error
 }
 
-// admissionWait is a call waiting for its argument bytes to be admitted.
+// admissionWait is a call waiting for its argument bytes to be admitted: by its connection, in
+// leaseTables.admissions, and then by the process, in the warehouse's queue (process), where it
+// counts against its connection (counted).
 type admissionWait struct {
-	bytes int64
-	ready chan admissionResult // buffered: it takes its one result without a receiver
-	timer *time.Timer
+	bytes   int64
+	session *leaseSession
+	ready   chan admissionResult // buffered: it takes its one result without a receiver
+	timer   *time.Timer
+	counted bool
+	process *resource.ArgumentLoadWait
 }
 
 // leaseTables are the two lease tables of one connection, under the connection's mutex.
@@ -1631,10 +1644,13 @@ func (t *leaseTables) cancelLoad(record *heldRecord) {
 
 // ---- holder: loading the leased values of a call ------------------------------------------------
 
-// admitArguments admits argument bytes against MaximumArgumentLoad (docs/tensor-arguments.md,
-// "Node", step 4): more than the bound alone is Management ParserLimitExceeded at once; bytes
-// that fit alone but not beside the calls in progress wait, first come first served, and a wait
-// longer than LeaseStallTimeout is Management Timeout.
+// admitArguments admits argument bytes against MaximumArgumentLoad of the connection and then of
+// the process, the warehouse's (docs/tensor-arguments.md, "Node", step 4, and "Limits and memory
+// bounds", "The process bounds"): more than either bound alone is Management ParserLimitExceeded
+// at once, with the connection's message when both are passed; bytes that fit alone but not
+// beside the calls in progress wait, first come first served, for the connection and then, still
+// counted by the connection, for the process, and a wait longer than LeaseStallTimeout in all is
+// Management Timeout.
 func (t *leaseTables) admitArguments(ctx context.Context, bytes int64) (*leaseAdmission, error) {
 	c := t.c
 	c.mu.Lock()
@@ -1644,28 +1660,32 @@ func (t *leaseTables) admitArguments(ctx context.Context, bytes int64) (*leaseAd
 		return nil, core.ManagementError(core.ParserLimitExceeded,
 			"The leased arguments of the call are %d bytes, above maximumArgumentLoad (%d).", bytes, maximum)
 	}
+	if w := c.warehouse; w != nil {
+		if process := w.MaximumArgumentLoad(); process > 0 && bytes > process {
+			c.mu.Unlock()
+			return nil, core.ManagementError(core.ParserLimitExceeded,
+				"The leased arguments of the call are %d bytes, above maximumArgumentLoad of this process (%d).", bytes, process)
+		}
+	}
 	if t.session.ended {
 		c.mu.Unlock()
 		return nil, transferFailed("The connection has closed.")
 	}
-	if len(t.admissions) == 0 && (maximum <= 0 || t.admitted+bytes <= maximum) {
-		admission := t.grantLocked(bytes)
-		c.mu.Unlock()
-		return admission, nil
-	}
-	wait := &admissionWait{bytes: bytes, ready: make(chan admissionResult, 1)}
+	wait := &admissionWait{bytes: bytes, session: t.session, ready: make(chan admissionResult, 1)}
+	// One stall timeout over both waits, from the start of the first. It is set before the call
+	// is queued: the process may admit it from another connection's goroutine, which stops it.
 	if stall := c.leaseSettings.LeaseStallTimeout; stall > 0 {
 		wait.timer = time.AfterFunc(stall, func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			if t.removeAdmissionLocked(wait) {
+			if t.stopWaitingLocked(wait) {
 				wait.ready <- admissionResult{err: core.ManagementError(core.Timeout,
 					"The call waited %d ms for %d bytes of argument load.", stall.Milliseconds(), bytes)}
-				t.admitWaitingLocked()
 			}
 		})
 	}
 	t.admissions = append(t.admissions, wait)
+	t.admitWaitingLocked()
 	c.mu.Unlock()
 
 	select {
@@ -1673,11 +1693,7 @@ func (t *leaseTables) admitArguments(ctx context.Context, bytes int64) (*leaseAd
 		return result.admission, result.err
 	case <-ctx.Done():
 		c.mu.Lock()
-		if t.removeAdmissionLocked(wait) {
-			if wait.timer != nil {
-				wait.timer.Stop()
-			}
-			t.admitWaitingLocked()
+		if t.stopWaitingLocked(wait) {
 			c.mu.Unlock()
 			return nil, ctx.Err()
 		}
@@ -1690,33 +1706,68 @@ func (t *leaseTables) admitArguments(ctx context.Context, bytes int64) (*leaseAd
 	}
 }
 
-func (t *leaseTables) removeAdmissionLocked(wait *admissionWait) bool {
+// stopWaitingLocked takes a call out of the queue it waits in, the connection's or the
+// process's, and gives back what its connection counted for it; false when it no longer waits.
+func (t *leaseTables) stopWaitingLocked(wait *admissionWait) bool {
+	removed := false
 	for i, entry := range t.admissions {
 		if entry == wait {
 			t.admissions = append(t.admissions[:i:i], t.admissions[i+1:]...)
-			return true
+			removed = true
+			break
 		}
 	}
-	return false
+	if !removed && wait.process != nil && t.c.warehouse != nil {
+		removed = t.c.warehouse.LeaveArgumentLoadQueue(wait.process)
+	}
+	if !removed {
+		return false
+	}
+	if wait.timer != nil {
+		wait.timer.Stop()
+	}
+	if wait.counted && wait.session == t.session {
+		t.admitted = max(0, t.admitted-wait.bytes)
+	}
+	wait.counted = false
+	// Whoever waited behind it may fit now.
+	t.admitWaitingLocked()
+	return true
 }
 
-func (t *leaseTables) grantLocked(bytes int64) *leaseAdmission {
-	t.admitted += bytes
-	return &leaseAdmission{tables: t, session: t.session, bytes: bytes}
-}
-
+// admitWaitingLocked admits the calls at the head of the connection's queue while they fit, and
+// passes each to the process's queue, where it still counts against the connection; without a
+// warehouse the connection's admission is the whole of it.
 func (t *leaseTables) admitWaitingLocked() {
 	maximum := t.c.leaseSettings.MaximumArgumentLoad
+	warehouse := t.c.warehouse
 	for len(t.admissions) > 0 {
 		next := t.admissions[0]
 		if maximum > 0 && t.admitted+next.bytes > maximum {
 			return
 		}
 		t.admissions = t.admissions[1:]
-		if next.timer != nil {
-			next.timer.Stop()
+		t.admitted += next.bytes
+		next.counted = true
+		admission := &leaseAdmission{tables: t, session: next.session, bytes: next.bytes}
+		if warehouse == nil {
+			if next.timer != nil {
+				next.timer.Stop()
+			}
+			next.ready <- admissionResult{admission: admission}
+			continue
 		}
-		next.ready <- admissionResult{admission: t.grantLocked(next.bytes)}
+		admission.warehouse = warehouse
+		// Granted runs under the warehouse's lock, perhaps for a call of another connection: it
+		// only stops the timer and hands over the admission.
+		wait := next
+		next.process = &resource.ArgumentLoadWait{Bytes: next.bytes, Owner: next.session, Call: next, Granted: func() {
+			if wait.timer != nil {
+				wait.timer.Stop()
+			}
+			wait.ready <- admissionResult{admission: admission}
+		}}
+		warehouse.QueueArgumentLoad(next.process)
 	}
 }
 
@@ -1804,6 +1855,7 @@ func (t *leaseTables) loadEach(ctx context.Context, handles []AnyTensorLease, re
 // every handle of the session is dead. The next session allocates ids from the start. It runs
 // with c.mu held, before the pending requests fail, so the reads of failed loads leave them.
 func (t *leaseTables) closeLocked() {
+	ended := t.session
 	t.session.ended = true
 	t.session = &leaseSession{}
 
@@ -1831,7 +1883,17 @@ func (t *leaseTables) closeLocked() {
 	t.clearQueueLocked()
 	t.windowOutstanding = 0
 
-	for _, wait := range t.admissions {
+	// The calls of the session leave both counts: those that wait, here or for the process, fail;
+	// what the process counted for those in progress is given back.
+	waiting := t.admissions
+	if w := t.c.warehouse; w != nil {
+		for _, left := range w.ReleaseArgumentLoads(ended) {
+			if wait, ok := left.Call.(*admissionWait); ok {
+				waiting = append(waiting, wait)
+			}
+		}
+	}
+	for _, wait := range waiting {
 		if wait.timer != nil {
 			wait.timer.Stop()
 		}

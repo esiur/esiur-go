@@ -205,6 +205,10 @@ type CallRequestRead struct {
 	// Deadline is the milliseconds from the arrival of the request; nil for none
 	// (docs/call-deadline.md).
 	Deadline *uint32
+	// WellKnown is the parser's note that it decoded a well-known record while it read the
+	// request, so that an argument may hold a QuantizedTensor at any depth
+	// (docs/tensor-quantized.md, "A record inside another value"; ValidateQuantizedReceived).
+	WellKnown bool
 }
 
 // Positional is the arguments by position: Arguments in the list form, and in the indexed form
@@ -233,6 +237,8 @@ type LeasedReplyRead struct {
 	Value any
 	// Leases are the leased values in the order of their heads in the bytes; at least one.
 	Leases []*LeaseRef
+	// WellKnown is the parser's note that it decoded a well-known record while it read the reply.
+	WellKnown bool
 }
 
 // headReader is what a reader does with a head it finds where a head may be: member is the
@@ -553,6 +559,7 @@ func (p *Parser) ParseCallValue(data []byte, offset, targetCount int, senderPari
 // a request that has one, before the arguments are read: reading them may take long, and that time
 // counts (docs/call-deadline.md, "Node").
 func (p *Parser) ParseCallRequest(data []byte, offset, targetCount int, senderParity uint32, onDeadline func(milliseconds uint32)) (*CallRequestRead, error) {
+	decodedBefore := WellKnownRecordsDecoded()
 	items, err := p.listItems(data, offset)
 	if err != nil {
 		return nil, err
@@ -596,6 +603,7 @@ func (p *Parser) ParseCallRequest(data []byte, offset, targetCount int, senderPa
 		return nil, err
 	}
 	read.Leases = counter.leases
+	read.WellKnown = WellKnownRecordsDecoded() != decodedBefore
 	return read, nil
 }
 
@@ -604,6 +612,7 @@ func (p *Parser) ParseCallRequest(data []byte, offset, targetCount int, senderPa
 // Record or Tuple with heads as fields or elements; it has at least one. senderParity is the
 // parity of the ids the node that replied allocates. Errors are as for ParseCallValue.
 func (p *Parser) ParseLeasedReply(data []byte, offset int, senderParity uint32) (*LeasedReplyRead, error) {
+	decodedBefore := WellKnownRecordsDecoded()
 	items, err := p.listItems(data, offset)
 	if err != nil {
 		return nil, err
@@ -628,7 +637,7 @@ func (p *Parser) ParseLeasedReply(data []byte, offset int, senderParity uint32) 
 	if err := counter.check(); err != nil {
 		return nil, err
 	}
-	return &LeasedReplyRead{Value: value, Leases: counter.leases}, nil
+	return &LeasedReplyRead{Value: value, Leases: counter.leases, WellKnown: WellKnownRecordsDecoded() != decodedBefore}, nil
 }
 
 // ---- composing ----------------------------------------------------------------------------

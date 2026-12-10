@@ -628,6 +628,104 @@ func TestARegionWriteChangesTheNodeAndComesBackAsANotification(t *testing.T) {
 	}
 }
 
+// An empty region is a write like any other (docs/tensor-region-writes.md, "Node";
+// docs/review-follow-ups.md, item 7): Base is checked, the resource is asked, no element changes,
+// the property takes the next revision and every copy is told with a PropertyRegionModified of
+// no elements. A read of an empty region answers a tensor of no elements; one past the end is
+// refused.
+func TestAnEmptyRegionIsWrittenAndReadLikeAnyOther(t *testing.T) {
+	node, large := hostLarge(t, ServerConfig{})
+	c, writer := attachLarge(t, node, Config{})
+	_, reader := attachLarge(t, node, Config{})
+	ctx := timeout(t)
+	id := writer.InstanceID()
+	before, age := large.snapshot()
+
+	// A conditional write on another revision loses, empty or not.
+	empty := data.MustTensor([]int{0, largeColumns}, []float32{})
+	_, err := writer.SetRegionAt(ctx, "weights", []int{3, 0}, empty, age+1)
+	code, message := messageOf(t, err)
+	if code != core.RevisionConflict || message != fmt.Sprintf("Property `weights` is at revision %d and the write builds on revision %d.", age, age+1) {
+		t.Fatalf("a write on another revision: %s %q", code, message)
+	}
+
+	// With the property's revision it is taken, and takes the next revision.
+	revision, err := writer.SetRegionAt(ctx, "weights", []int{3, 0}, empty, age)
+	must(t, err)
+	if revision <= age || large.Instance().AgeOf(0) != revision {
+		t.Fatalf("the empty write was given revision %d after %d; the node is at %d", revision, age, large.Instance().AgeOf(0))
+	}
+	// Empty in the last dimension, and at the end of the tensor.
+	for _, write := range []struct {
+		offset []int
+		value  *data.Tensor[float32]
+	}{
+		{[]int{5, 7}, data.MustTensor([]int{2, 0}, []float32{})},
+		{[]int{largeRows, 0}, data.MustTensor([]int{0, largeColumns}, []float32{})},
+	} {
+		next, err := writer.SetRegion(ctx, "weights", write.offset, write.value)
+		must(t, err)
+		if next <= revision {
+			t.Fatalf("the write at %v was given revision %d after %d", write.offset, next, revision)
+		}
+		revision = next
+	}
+	after, _ := large.snapshot()
+	if !reflect.DeepEqual(after, before) {
+		t.Fatal("an empty write changed an element")
+	}
+	large.mu.Lock()
+	asked := large.regionWrites
+	large.mu.Unlock()
+	if asked != 3 {
+		t.Fatalf("the resource was asked %d times", asked)
+	}
+	// The notifications bring both copies to the revision of the last write.
+	eventually(t, func() bool { return writer.Age("weights") == revision && reader.Age("weights") == revision })
+	inStep(t, writer, large)
+	inStep(t, reader, large)
+
+	// Past the end: refused, and nothing changes.
+	_, err = c.SetPropertyRegion(ctx, id, 0, nil, []int{largeRows + 1, 0}, empty)
+	code, message = messageOf(t, err)
+	if code != core.RuntimeException || message != "Property `weights` is Tensor<Float32>[64,256] and has no region of size [0,256] at offset [65,0]." {
+		t.Fatalf("an empty region past the end: %s %q", code, message)
+	}
+	if large.Instance().AgeOf(0) != revision {
+		t.Fatal("a refused write took a revision")
+	}
+
+	// A read of an empty region, from the node.
+	read := func(offset, size []int) (data.AnyTensor, uint64, error) {
+		type answer struct {
+			age    uint64
+			region data.AnyTensor
+			err    error
+		}
+		done := make(chan answer, 1)
+		must(t, c.getPropertyRegion(id, 0, offset, size, func(age uint64, region data.AnyTensor, err error) {
+			done <- answer{age, region, err}
+		}))
+		select {
+		case a := <-done:
+			return a.region, a.age, a.err
+		case <-ctx.Done():
+			t.Fatal("no answer to a region read")
+		}
+		return nil, 0, nil
+	}
+	region, at, err := read([]int{3, 0}, []int{0, largeColumns})
+	must(t, err)
+	if at != revision || !reflect.DeepEqual(region.Type().Sizes, []int{0, largeColumns}) || region.Len() != 0 {
+		t.Fatalf("an empty region read as %v at %d", region, at)
+	}
+	_, _, err = read([]int{largeRows + 1, 0}, []int{0, largeColumns})
+	if code, message := messageOf(t, err); code != core.RuntimeException ||
+		message != "Property `weights` is Tensor<Float32>[64,256] and has no region of size [0,256] at offset [65,0]." {
+		t.Fatalf("an empty region read past the end: %v", err)
+	}
+}
+
 func TestAConditionalWriteLosesAgainstAnotherModificationAndSucceedsOnRetry(t *testing.T) {
 	node, large := hostLarge(t, ServerConfig{})
 	_, remote := attachLarge(t, node, Config{})

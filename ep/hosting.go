@@ -614,10 +614,12 @@ func (h *hostedSession) staticCall(tdu *data.ParsedTdu, deadline *servedDeadline
 }
 
 func (h *hostedSession) setProperty(callbackID uint32, tdu *data.ParsedTdu) error {
+	decodedBefore := data.WellKnownRecordsDecoded()
 	values, err := h.values(tdu, 3)
 	if err != nil {
 		return err
 	}
+	nested := data.WellKnownRecordsDecoded() != decodedBefore
 	r, instance, err := h.resource(values[0])
 	if err != nil {
 		return err
@@ -637,6 +639,13 @@ func (h *hostedSession) setProperty(callbackID uint32, tdu *data.ParsedTdu) erro
 	}
 	if property.ReadOnly {
 		return refuse(core.ReadOnlyProperty, "'%s' is read-only.", property.Name)
+	}
+	// A QuantizedTensor anywhere inside the written value is checked by the rules of its own
+	// (docs/tensor-quantized.md, "Validation"); the property's setter checks one that is the value.
+	if nested {
+		if err := data.ValidateQuantizedNested(values[2]); err != nil {
+			return h.conn.SendError(core.Exception, callbackID, core.RuntimeException, err.Error())
+		}
 	}
 	apply := func(value any) error {
 		if err := instance.SetValue(int(position), value); err != nil {

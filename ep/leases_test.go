@@ -17,6 +17,7 @@ import (
 	"github.com/esiur/esiur-go/core"
 	"github.com/esiur/esiur-go/data"
 	"github.com/esiur/esiur-go/packet"
+	"github.com/esiur/esiur-go/resource"
 )
 
 // Tensors above the limits as arguments and return values (docs/tensor-arguments.md), the lease
@@ -1000,6 +1001,44 @@ func TestLeaseEndedFromTheHolderReleasesTheOwnersLease(t *testing.T) {
 	expectError(t, err, core.Management, core.TransferFailed, "Lease 1 was released.")
 }
 
+// A LeaseEnded from the holder ends the owner's lease whatever its kind: an argument lease, and
+// one the holder is still reading (docs/tensor-arguments.md, "Notification: LeaseEnded";
+// docs/review-follow-ups.md, item 7). A read of it waiting at the owner and a later read are
+// answered LeaseNotFound, a holder's read fails with TransferFailed, and the call the lease
+// belongs to goes on.
+func TestLeaseEndedFromTheHolderEndsAnArgumentLeaseItIsStillReading(t *testing.T) {
+	pair := startLeasePair(t, ServerConfig{}, Config{})
+	ctx := timeout(t)
+	call := &struct{ name string }{"call"}
+	read, other := counting(8, 8), counting(2, 3)
+	ids := register(t, pair.client, call, read, other)
+	handle := hold(t, pair.server, ids[0], read, heldArgument)
+
+	// A read the owner's guard holds back, then the holder ends the lease.
+	unsent := fakeUnsent(pair.client, 1024)
+	unsent.Store(1000)
+	waiting := async(func() (data.AnyTensor, error) { return readRaw(ctx, pair.server, ids[0], []int{0, 0}, []int{8, 8}) })
+	eventually(t, func() bool { return pair.client.leases.waitingReads() == 1 })
+	pair.server.leases.sendLeaseEnded([]uint32{ids[0]}, nil)
+	eventually(t, func() bool { return !pair.client.leases.ownsLease(ids[0]) })
+	drained(pair.client, unsent, 0)
+	_, err := waiting.wait(t)
+	expectError(t, err, core.Management, core.LeaseNotFound, "")
+	_, err = readRaw(ctx, pair.server, ids[0], []int{0, 0}, []int{1, 1})
+	expectError(t, err, core.Management, core.LeaseNotFound, "")
+	_, err = handle.RegionTensor(ctx, []int{0, 0}, []int{1, 1})
+	expectError(t, err, core.Management, core.TransferFailed, "")
+
+	// The call goes on: its other argument lease is served, and ends with the call.
+	region, err := readRaw(ctx, pair.server, ids[1], []int{0, 0}, []int{2, 3})
+	if err != nil || !reflect.DeepEqual(floats(t, region), other.Data) {
+		t.Fatalf("the call's other lease read as %v (%v)", region, err)
+	}
+	if ended := pair.client.leases.endCallLeases(call, false); !reflect.DeepEqual(ended, ids[1:]) {
+		t.Fatalf("the call's end ended %v", ended)
+	}
+}
+
 func TestLeaseEndedIsNotSentForAnArgumentHandleWhichEndsWithItsCall(t *testing.T) {
 	pair := startLeasePair(t, ServerConfig{}, Config{})
 	tensor := counting(2, 3)
@@ -1383,6 +1422,109 @@ func TestArgumentLoadIsAdmittedFirstComeFirstServed(t *testing.T) {
 	expectError(t, err, core.Management, core.TransferFailed, "Connection closed.")
 }
 
+// The process bound on argument loads (docs/tensor-arguments.md, "Limits and memory bounds",
+// "The process bounds"): a call is admitted by its connection and then by the process, whose one
+// queue serves the calls of every connection first come first served; a call waits in it counted
+// by its connection, one LeaseStallTimeout over both waits, and a closing connection's calls
+// leave both counts.
+func TestArgumentLoadIsAdmittedByTheProcessAcrossConnections(t *testing.T) {
+	node := host(t, ServerConfig{LeaseConfig: LeaseConfig{MaximumArgumentLoad: 1000, LeaseStallTimeout: 100 * time.Millisecond}})
+	node.warehouse.SetMaximumArgumentLoad(150)
+	for range 2 {
+		client, err := Connect(timeout(t), node.tcp, Config{})
+		must(t, err)
+		t.Cleanup(client.Close)
+	}
+	eventually(t, func() bool {
+		connections := node.server.Connections()
+		return len(connections) == 2 && connections[0].IsAuthenticated() && connections[1].IsAuthenticated()
+	})
+	connections := node.server.Connections()
+	a, b := connections[0], connections[1]
+	w := node.warehouse
+	ctx := timeout(t)
+
+	// Above the process bound alone: refused before anything is counted. Above both: the
+	// connection's message.
+	_, err := a.leases.admitArguments(ctx, 151)
+	expectError(t, err, core.Management, core.ParserLimitExceeded,
+		"The leased arguments of the call are 151 bytes, above maximumArgumentLoad of this process (150).")
+	_, err = a.leases.admitArguments(ctx, 1001)
+	expectError(t, err, core.Management, core.ParserLimitExceeded, "The leased arguments of the call are 1001 bytes, above maximumArgumentLoad (1000).")
+	if w.ArgumentLoad() != 0 || a.leases.admittedArgumentLoad() != 0 {
+		t.Fatal("a refused call was counted")
+	}
+
+	// Beside a call of another connection: it waits counted by its connection, and times out.
+	first, err := a.leases.admitArguments(ctx, 100)
+	must(t, err)
+	if w.ArgumentLoad() != 100 {
+		t.Fatalf("the process counts %d bytes", w.ArgumentLoad())
+	}
+	timedOut := async(func() (*leaseAdmission, error) { return b.leases.admitArguments(ctx, 100) })
+	eventually(t, func() bool { return b.leases.admittedArgumentLoad() == 100 })
+	_, err = timedOut.wait(t)
+	expectError(t, err, core.Management, core.Timeout, "The call waited 100 ms for 100 bytes of argument load.")
+	if b.leases.admittedArgumentLoad() != 0 || w.ArgumentLoad() != 100 {
+		t.Fatal("a call that timed out is still counted")
+	}
+
+	// First come first served across the connections: a call that fits does not pass one of
+	// another connection that waits.
+	for _, c := range []*Connection{a, b} {
+		settings := c.LeaseSettings()
+		settings.LeaseStallTimeout = 0
+		c.SetLeaseSettings(settings)
+	}
+	waiting := async(func() (*leaseAdmission, error) { return b.leases.admitArguments(ctx, 100) })
+	eventually(t, func() bool { return b.leases.admittedArgumentLoad() == 100 })
+	later := async(func() (*leaseAdmission, error) { return a.leases.admitArguments(ctx, 10) })
+	eventually(t, func() bool { return a.leases.admittedArgumentLoad() == 110 })
+	time.Sleep(20 * time.Millisecond)
+	if later.isDone() || waiting.isDone() {
+		t.Fatal("a call was admitted past the process bound, or overtook one that waits")
+	}
+	first.release()
+	first.release() // once
+	if granted, err := waiting.wait(t); err != nil || granted.bytes != 100 {
+		t.Fatalf("the waiting call: %v", err)
+	}
+	if granted, err := later.wait(t); err != nil || granted.bytes != 10 {
+		t.Fatalf("the later call: %v", err)
+	}
+	if w.ArgumentLoad() != 110 || a.leases.admittedArgumentLoad() != 10 || b.leases.admittedArgumentLoad() != 100 {
+		t.Fatalf("the process counts %d bytes", w.ArgumentLoad())
+	}
+
+	// A call whose context ends while it waits for the process leaves both counts.
+	cancelled, cancel := context.WithCancel(ctx)
+	gone := async(func() (*leaseAdmission, error) { return a.leases.admitArguments(cancelled, 100) })
+	eventually(t, func() bool { return a.leases.admittedArgumentLoad() == 110 })
+	cancel()
+	if _, err := gone.wait(t); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled wait: %v", err)
+	}
+	if a.leases.admittedArgumentLoad() != 10 || w.ArgumentLoad() != 110 {
+		t.Fatal("a cancelled call is still counted")
+	}
+
+	// A closing connection: its waiting calls fail, its admitted calls leave the process's
+	// count, and the calls of the other connection behind them are admitted.
+	behind := async(func() (*leaseAdmission, error) { return a.leases.admitArguments(ctx, 100) })
+	eventually(t, func() bool { return a.leases.admittedArgumentLoad() == 110 })
+	closing := async(func() (*leaseAdmission, error) { return b.leases.admitArguments(ctx, 40) })
+	eventually(t, func() bool { return b.leases.admittedArgumentLoad() == 140 })
+	b.Close()
+	_, err = closing.wait(t)
+	expectError(t, err, core.Management, core.TransferFailed, "Connection closed.")
+	if granted, err := behind.wait(t); err != nil || granted.bytes != 100 {
+		t.Fatalf("the call behind the closed connection's: %v", err)
+	}
+	if w.ArgumentLoad() != 110 {
+		t.Fatalf("the process counts %d bytes after the close", w.ArgumentLoad())
+	}
+}
+
 // ---- sessions ---------------------------------------------------------------------------------
 
 func TestEveryHandleIsDeadOnceItsSessionHasClosed(t *testing.T) {
@@ -1446,8 +1588,18 @@ func TestTheLeaseSettingsHaveTheDefaultsOfTheDocument(t *testing.T) {
 	if defaults != want || DefaultLeaseSettings() != want {
 		t.Fatalf("the defaults are %+v", defaults)
 	}
-	if NewConnection(Config{}).InlineTensorLimit() != 0 || resourceWarehouseBound(t) != 0 {
-		t.Fatal("InlineTensorLimit and the process bound are set by default")
+	if NewConnection(Config{}).InlineTensorLimit() != 0 {
+		t.Fatal("InlineTensorLimit is set by default")
+	}
+	// The process bounds are 1 GiB each by default (docs/review-follow-ups.md, item 3).
+	if leased, arguments := resourceWarehouseBounds(t); leased != 1<<30 || arguments != 1<<30 ||
+		resource.DefaultProcessMaximumLeasedBytes != 1<<30 || resource.DefaultProcessMaximumArgumentLoad != 1<<30 {
+		t.Fatalf("the process bounds are %d and %d by default", leased, arguments)
+	}
+	w := resource.NewWarehouse(nil)
+	w.SetMaximumArgumentLoad(-1)
+	if w.MaximumArgumentLoad() != 0 {
+		t.Fatal("a negative process bound")
 	}
 
 	// In a configuration a negative value is no bound; on a connection 0 is.
@@ -1477,10 +1629,10 @@ func TestTheLeaseSettingsHaveTheDefaultsOfTheDocument(t *testing.T) {
 	}
 }
 
-func resourceWarehouseBound(t *testing.T) int64 {
+func resourceWarehouseBounds(t *testing.T) (leased, arguments int64) {
 	t.Helper()
 	node := host(t, ServerConfig{})
-	return node.warehouse.MaximumLeasedBytes()
+	return node.warehouse.MaximumLeasedBytes(), node.warehouse.MaximumArgumentLoad()
 }
 
 func TestATensorLeaseIsDeclaredAsTheTensorItStandsFor(t *testing.T) {

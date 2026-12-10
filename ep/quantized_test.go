@@ -179,8 +179,14 @@ func sameRecord(t *testing.T, what string, got any, want *data.QuantizedTensor) 
 // hostQuantizer is a node without a TypeRegistry that hosts a Quantizer at sys/quantizer.
 func hostQuantizer(t *testing.T, cfg ServerConfig, setup func(*Quantizer)) (*hostedNode, *Quantizer) {
 	t.Helper()
+	return hostQuantizerWith(t, cfg, nil, setup)
+}
+
+// hostQuantizerWith is hostQuantizer with a warehouse whose registry is registry.
+func hostQuantizerWith(t *testing.T, cfg ServerConfig, registry *data.TypeRegistry, setup func(*Quantizer)) (*hostedNode, *Quantizer) {
+	t.Helper()
 	ctx := context.Background()
-	w := resource.NewWarehouse(nil)
+	w := resource.NewWarehouse(registry)
 	w.RegisterPermissions(security.AllowAll{})
 	must(t, w.Put(ctx, "sys", resource.NewMemoryStore()))
 	q := &Quantizer{}
@@ -313,11 +319,13 @@ func quantizedRefusalOf(t *testing.T, what string, err error, message string) {
 }
 
 type quantizedReject struct {
-	Name     string  `json:"name"`
-	Kind     string  `json:"kind"`
-	Hex      string  `json:"hex"`
-	Message  *string `json:"message"`
-	Outcomes *struct {
+	Name    string  `json:"name"`
+	Kind    string  `json:"kind"`
+	Hex     string  `json:"hex"`
+	Message *string `json:"message"`
+	// Container is what holds the record of a nested entry.
+	Container string `json:"container"`
+	Outcomes  *struct {
 		Send     string `json:"send"`
 		Argument struct {
 			ErrorType string `json:"errorType"`
@@ -327,18 +335,34 @@ type quantizedReject struct {
 			ErrorType string `json:"errorType"`
 			Code      int    `json:"code"`
 		} `json:"writtenProperty"`
-		ReturnValue struct {
-			ErrorType string `json:"errorType"`
-			Code      int    `json:"code"`
-		} `json:"returnValue"`
-		Reply struct {
+		ReturnValue fixtureOutcome `json:"returnValue"`
+		Reply       struct {
 			ErrorType string `json:"errorType"`
 			Code      int    `json:"code"`
 			Local     bool   `json:"local"`
 		} `json:"reply"`
 		AttachReply  string `json:"attachReply"`
 		Notification string `json:"notification"`
+		// StreamItem is the outcome of a stream item, which Go does not check: it has no streams.
+		StreamItem *fixtureOutcome `json:"streamItem"`
 	} `json:"outcomes"`
+}
+
+// fixtureOutcome is an error of the fixture's outcomes, or a word for what happens instead
+// ("notChecked").
+type fixtureOutcome struct {
+	ErrorType string `json:"errorType"`
+	Code      int    `json:"code"`
+	Local     bool   `json:"local"`
+	Word      string `json:"-"`
+}
+
+func (o *fixtureOutcome) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '"' {
+		return json.Unmarshal(b, &o.Word)
+	}
+	type plain fixtureOutcome
+	return json.Unmarshal(b, (*plain)(o))
 }
 
 func loadQuantizedRejects(t *testing.T) []quantizedReject {
@@ -418,6 +442,103 @@ func TestTheQuantizedRejectsOfTheFixtureAtEveryMemberBoundary(t *testing.T) {
 	}
 	if records != 26 {
 		t.Fatalf("%d record entries in quantizedRejects", records)
+	}
+}
+
+// nestedOuter is the Go type of the record LeasedOuter of the lease sections, TypeDef 2.
+type nestedOuter struct {
+	Inner any `esiur:"inner"`
+	Step  any `esiur:"step"`
+}
+
+func nestedOuterRegistry(t *testing.T) *data.TypeRegistry {
+	t.Helper()
+	registry := data.NewTypeRegistry()
+	_, err := registry.Add(&data.TypeDefinition{ID: 2, Kind: data.KindRecord, Name: "LeasedOuter", GoType: reflect.TypeOf(nestedOuter{}),
+		Properties: []data.TypeDefProperty{{Name: "inner", ValueType: data.T.Dynamic}, {Name: "step", ValueType: data.T.String}}})
+	must(t, err)
+	return registry
+}
+
+// The nested entries of quantizedRejects (docs/tensor-quantized.md, "A record inside another
+// value"): the record of values-float32 in a list, a map value, a tuple and a field of a record.
+// A sender checks the top level only, so the value is sent; every receiver refuses it with the
+// record's message: the node as an argument and as a written property, the caller as a result,
+// an attach reply and a notification. Go has no streams, so the streamItem outcome is not
+// exercised.
+func TestTheNestedQuantizedRejectsOfTheFixture(t *testing.T) {
+	var containers []string
+	for _, e := range loadQuantizedRejects(t) {
+		e := e
+		if e.Kind != "nested" {
+			continue
+		}
+		containers = append(containers, e.Container)
+		t.Run(e.Name, func(t *testing.T) {
+			o := e.Outcomes
+			if e.Message == nil || o == nil || o.Send != "notChecked" || o.ReturnValue.Word != "notChecked" ||
+				o.AttachReply != "attachFails" || o.Notification != "dropped" || !o.Reply.Local ||
+				o.StreamItem == nil || o.StreamItem.ErrorType != "Exception" || o.StreamItem.Code != 0 {
+				t.Fatalf("%s has outcomes this test does not know: %+v", e.Name, o)
+			}
+			for _, place := range []struct {
+				errorType string
+				code      int
+			}{{o.Argument.ErrorType, o.Argument.Code}, {o.WrittenProperty.ErrorType, o.WrittenProperty.Code}, {o.Reply.ErrorType, o.Reply.Code}} {
+				if place.errorType != "Exception" || core.ExceptionCode(place.code) != core.RuntimeException {
+					t.Fatalf("%s has outcomes this test does not know: %+v", e.Name, o)
+				}
+			}
+			message := *e.Message
+			registry := nestedOuterRegistry(t)
+			wire, err := hex.DecodeString(e.Hex)
+			must(t, err)
+			value := func() any {
+				v, err := data.NewParser(registry).Parse(wire)
+				must(t, err)
+				return v
+			}
+			// The check on send passes it.
+			if err := data.ValidateQuantized(value()); err != nil {
+				t.Fatalf("a sender checks it: %v", err)
+			}
+
+			valid, _ := fp8Records(data.TruFloat8E4M3)
+			node, q := hostQuantizerWith(t, ServerConfig{}, registry, func(q *Quantizer) { q.Record.Init(valid) })
+			ctx := timeout(t)
+			c, err := Connect(ctx, node.tcp, Config{Registry: registry})
+			must(t, err)
+			defer c.Close()
+			quantizer, err := c.Get(ctx, "sys/quantizer")
+			must(t, err)
+
+			// An argument: the function does not run.
+			_, err = quantizer.Invoke(ctx, "take", value())
+			quantizedRefusalOf(t, "the node took the argument", err, message)
+			if q.takenCount() != 0 {
+				t.Fatal("the function ran")
+			}
+			// A written property: the property keeps its value.
+			if err := quantizer.Set(ctx, "anything", value()); err == nil {
+				t.Fatal("the node wrote the property")
+			} else {
+				quantizedRefusalOf(t, "the node took the written property", err, message)
+			}
+			if q.Anything.Get() != nil {
+				t.Fatal("the node wrote the property")
+			}
+			// A return value is sent unchecked, and the caller fails the reply.
+			q.mu.Lock()
+			q.give = value()
+			q.mu.Unlock()
+			_, err = quantizer.Invoke(ctx, "give")
+			quantizedRefusalOf(t, "the caller took the result", err, message)
+
+			rejectedOnReceipt(t, Config{Registry: registry}, &e)
+		})
+	}
+	if !slices.Equal(containers, []string{"list", "map", "tuple", "record"}) {
+		t.Fatalf("the nested entries are in %v", containers)
 	}
 }
 
@@ -532,16 +653,24 @@ func rejectedAtEveryMemberBoundary(t *testing.T, e *quantizedReject) {
 	_, err = quantizer.Invoke(ctx, "give")
 	quantizedRefusalOf(t, "the node returned the record", err, message)
 
-	// A record nested in another value is checked on neither side.
-	nested, err := quantizer.Invoke(ctx, "nest", []any{rejectedRecord(t, e)})
-	must(t, err)
-	if items, ok := nested.([]any); !ok || len(items) != 1 {
-		t.Fatalf("nest answered %#v", nested)
-	} else {
-		sameRecord(t, "the nested record", items[0], rejectedRecord(t, e))
+	// A record nested in another value is sent as it is, and refused where it is received
+	// (docs/tensor-quantized.md, "A record inside another value"): by the node as an argument and
+	// as a written property, by the caller as a result, which the node sends unchecked.
+	_, err = quantizer.Invoke(ctx, "nest", []any{rejectedRecord(t, e)})
+	quantizedRefusalOf(t, "the node took a nested argument", err, message)
+	anything, _ := quantizer.TypeDef().FindProperty("anything")
+	err = c.SetProperty(ctx, quantizer.InstanceID(), anything.Index, []any{rejectedRecord(t, e)})
+	quantizedRefusalOf(t, "the node took a nested written property", err, message)
+	if q.Anything.Get() != nil {
+		t.Fatal("the node wrote the nested record")
 	}
+	q.mu.Lock()
+	q.give = []any{rejectedRecord(t, e)}
+	q.mu.Unlock()
+	_, err = quantizer.Invoke(ctx, "give")
+	quantizedRefusalOf(t, "the caller took a nested result", err, message)
 
-	rejectedOnReceipt(t, e)
+	rejectedOnReceipt(t, Config{}, e)
 }
 
 // scriptedQuantizer is a proxy, over a scripted peer, of a resource whose property 0 `record` is a
@@ -581,7 +710,7 @@ func quantizerTypeDef() *resource.TypeDef {
 // rejectedOnReceipt checks the outcomes of a record that breaks a rule where a caller and a proxy
 // receive it: a reply fails its call here, an attach reply fails the attach, a notification is
 // dropped without asking for anything again.
-func rejectedOnReceipt(t *testing.T, e *quantizedReject) {
+func rejectedOnReceipt(t *testing.T, cfg Config, e *quantizedReject) {
 	t.Helper()
 	message := *e.Message
 	value, err := hex.DecodeString(e.Hex)
@@ -589,7 +718,7 @@ func rejectedOnReceipt(t *testing.T, e *quantizedReject) {
 	valid, _ := fp8Records(data.TruFloat8E5M2)
 
 	// A Completed reply that ends a call.
-	peer, _ := scriptedQuantizer(t, valid)
+	peer, _ := scriptedQuantizerWith(t, cfg, valid)
 	call := async(func() (any, error) { return peer.c.Invoke(context.Background(), scriptedID, 0) })
 	id, _ := peer.next(packet.InvokeFunction)
 	peer.feed(packet.ComposeReply(packet.ReplyCompleted, id, value))
@@ -601,7 +730,7 @@ func rejectedOnReceipt(t *testing.T, e *quantizedReject) {
 	}
 
 	// A property in an attach reply: the attach fails, and nothing is attached or sent.
-	c := NewConnection(Config{})
+	c := NewConnection(cfg)
 	attachPeer := &scriptedPeer{t: t, c: c}
 	c.Assign(attachPeer)
 	t.Cleanup(func() { c.NetworkClose(attachPeer) })
@@ -622,7 +751,7 @@ func rejectedOnReceipt(t *testing.T, e *quantizedReject) {
 	}
 
 	// A PropertyModified: dropped, the property keeps its value and nothing is asked again.
-	peer, proxy := scriptedQuantizer(t, valid)
+	peer, proxy := scriptedQuantizerWith(t, cfg, valid)
 	peer.feed(rawNotification(packet.PropertyModified, append(scriptedItems(11, 0), value)...))
 	if peer.isClosed() || !peer.quiet() || proxy.Value("record") != any(valid) || proxy.Age("record") != 10 {
 		t.Fatalf("the notification was applied: %v at %d", proxy.Value("record"), proxy.Age("record"))

@@ -157,7 +157,9 @@ if handle, ok := result.(*ep.TensorLease[float32]); ok {
 `Load(ctx, progress)` reads a whole handle. A node loads at most `MaximumArgumentLoad` (256 MiB)
 of leased arguments per connection and a caller `MaximumResultLoad` (256 MiB) per result
 (`ep.LeaseConfig` in `ep.Config`); `Signature.MaximumBytes` bounds one argument, refused before any
-read. A handle belongs to the session it came from, and a result handle that is never released
+read. Across all connections of a process the warehouse bounds the leased arguments of the calls
+in progress (`Warehouse.SetMaximumArgumentLoad`) and the result leases
+(`Warehouse.SetMaximumLeasedBytes`), 1 GiB each by default; 0 is no bound. A handle belongs to the session it came from, and a result handle that is never released
 ends after `LeaseIdleTimeout` (60 s) on the node. A lease is a snapshot: every read of it gives
 the bytes the tensor had when it was leased. `LeaseConfig.LeaseCopies` says how the owner keeps
 that: `ep.LeaseCopiesResults` (the zero value) copies a result when it is leased and serves an
@@ -180,7 +182,9 @@ or 4-bit values packed two to a byte) with their scale (a tensor of `Float16`, `
 `data.QuantizedPerAxis(rank, axis)` per axis, `data.QuantizedBlocked(rank, axis, blockSize)`
 blocked along one axis, or any list such as `[]uint32{128, 128}` for blocks in several
 dimensions. These are the forms of ONNX `QuantizeLinear` and PyTorch, and block-wise FP8 weights.
-Every Esiur library has it built in. It is checked where it meets a member (`Validate`), and `Dequantize`
+Every Esiur library has it built in. It is checked where it meets a member (`Validate`): a sender
+checks a record that is the value itself, and a receiver every record in the value, inside lists,
+maps, tuples and other records too. `Dequantize`
 gives a `*data.Tensor[float32]`. A record received under the handle API, a `*data.LeasedRecord`,
 is made whole with `data.QuantizedTensorFromLeased(ctx, record)`.
 

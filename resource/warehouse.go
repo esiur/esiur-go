@@ -43,11 +43,23 @@ type Warehouse struct {
 	encryption  map[string]security.EncryptionProvider
 	encOrder    []string
 
-	// The result leases of every connection of the process (see MaximumLeasedBytes).
-	leaseMu            sync.Mutex
-	maximumLeasedBytes int64
-	leasedBytes        int64
+	// The result leases of every connection of the process (see MaximumLeasedBytes), and the
+	// leased arguments of the calls in progress on every connection (see MaximumArgumentLoad).
+	leaseMu             sync.Mutex
+	maximumLeasedBytes  int64
+	leasedBytes         int64
+	maximumArgumentLoad int64
+	argumentLoad        int64
+	argumentLoadBy      map[any]int64
+	argumentQueue       []*ArgumentLoadWait
 }
+
+const (
+	// DefaultProcessMaximumLeasedBytes is the default of Warehouse.MaximumLeasedBytes: 1 GiB.
+	DefaultProcessMaximumLeasedBytes = 1 << 30
+	// DefaultProcessMaximumArgumentLoad is the default of Warehouse.MaximumArgumentLoad: 1 GiB.
+	DefaultProcessMaximumArgumentLoad = 1 << 30
+)
 
 // NewWarehouse returns an empty warehouse; registry may be nil.
 func NewWarehouse(registry *data.TypeRegistry) *Warehouse {
@@ -58,6 +70,10 @@ func NewWarehouse(registry *data.TypeRegistry) *Warehouse {
 		typesByID:  map[uint64]*HostedType{},
 		auth:       map[string]security.AuthProvider{},
 		encryption: map[string]security.EncryptionProvider{},
+
+		maximumLeasedBytes:  DefaultProcessMaximumLeasedBytes,
+		maximumArgumentLoad: DefaultProcessMaximumArgumentLoad,
+		argumentLoadBy:      map[any]int64{},
 	}
 }
 
@@ -229,8 +245,9 @@ func (w *Warehouse) Stores() []Store {
 }
 
 // MaximumLeasedBytes bounds the bytes of the result leases held by every connection that serves
-// this warehouse together (docs/tensor-arguments.md, "Limits and memory bounds"). 0, the
-// default, is no bound: each connection keeps its own MaximumLeasedBytes.
+// this warehouse together (docs/tensor-arguments.md, "Limits and memory bounds"), beside each
+// connection's own MaximumLeasedBytes. 1 GiB by default (DefaultProcessMaximumLeasedBytes); 0 is
+// no bound.
 func (w *Warehouse) MaximumLeasedBytes() int64 {
 	w.leaseMu.Lock()
 	defer w.leaseMu.Unlock()
@@ -275,6 +292,138 @@ func (w *Warehouse) ReleaseLeasedBytes(bytes int64) {
 		w.leasedBytes = 0
 	}
 	w.leaseMu.Unlock()
+}
+
+// MaximumArgumentLoad bounds the bytes of the leased arguments being loaded or held by the calls
+// in progress on every connection that serves this warehouse together (docs/tensor-arguments.md,
+// "Limits and memory bounds", "The process bounds"), beside each connection's own
+// MaximumArgumentLoad: a call alone above it is answered Management ParserLimitExceeded before
+// any read, and one that fits alone but not beside the others waits, first come first served
+// across the connections, and is answered Management Timeout after its connection's
+// LeaseStallTimeout. 1 GiB by default (DefaultProcessMaximumArgumentLoad); 0 is no bound.
+func (w *Warehouse) MaximumArgumentLoad() int64 {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	return w.maximumArgumentLoad
+}
+
+// SetMaximumArgumentLoad changes MaximumArgumentLoad; 0, or a negative value, is no bound. Calls
+// that wait and fit the new bound are admitted.
+func (w *Warehouse) SetMaximumArgumentLoad(bytes int64) {
+	if bytes < 0 {
+		bytes = 0
+	}
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	w.maximumArgumentLoad = bytes
+	w.admitArgumentLoadsLocked()
+}
+
+// ArgumentLoad is the bytes of the leased arguments the process has admitted for the calls in
+// progress on the connections of this warehouse.
+func (w *Warehouse) ArgumentLoad() int64 {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	return w.argumentLoad
+}
+
+// ArgumentLoadWait is a call that waits for the process to admit the bytes of its leased
+// arguments (Warehouse.QueueArgumentLoad): the connection that admitted it fills it in.
+type ArgumentLoadWait struct {
+	// Bytes are the bytes of the call's leased arguments.
+	Bytes int64
+	// Owner is what the bytes are counted for until they are given back: the session of the
+	// connection the call arrived on (Warehouse.ReleaseArgumentLoads).
+	Owner any
+	// Granted is called once, with the warehouse's lock held, when the process admits the call;
+	// it must neither block nor take a lock the connection holds while it queues a call.
+	Granted func()
+	// Call is the connection's own record of the call, for its use.
+	Call any
+}
+
+// QueueArgumentLoad puts a call its connection admitted in the process's queue, first come first
+// served across the connections. It is admitted, and wait.Granted called, at once when it fits
+// and no call waits before it.
+func (w *Warehouse) QueueArgumentLoad(wait *ArgumentLoadWait) {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	w.argumentQueue = append(w.argumentQueue, wait)
+	w.admitArgumentLoadsLocked()
+}
+
+// LeaveArgumentLoadQueue takes a call out of the process's queue, when its wait timed out or it
+// ended. It reports false when the call no longer waits: it was admitted, and its bytes are
+// counted until ReleaseArgumentLoad.
+func (w *Warehouse) LeaveArgumentLoadQueue(wait *ArgumentLoadWait) bool {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	for i, entry := range w.argumentQueue {
+		if entry == wait {
+			w.argumentQueue = append(w.argumentQueue[:i:i], w.argumentQueue[i+1:]...)
+			// Whoever waited behind it may fit now.
+			w.admitArgumentLoadsLocked()
+			return true
+		}
+	}
+	return false
+}
+
+// ReleaseArgumentLoad gives back the bytes of an admitted call when it ends. Bytes of an owner
+// that ReleaseArgumentLoads gave back already are not given back twice.
+func (w *Warehouse) ReleaseArgumentLoad(owner any, bytes int64) {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	counted, ok := w.argumentLoadBy[owner]
+	if !ok {
+		return
+	}
+	bytes = min(bytes, counted)
+	if counted -= bytes; counted == 0 {
+		delete(w.argumentLoadBy, owner)
+	} else {
+		w.argumentLoadBy[owner] = counted
+	}
+	w.argumentLoad = max(0, w.argumentLoad-bytes)
+	w.admitArgumentLoadsLocked()
+}
+
+// ReleaseArgumentLoads ends the calls of an owner whose connection closed: the bytes of those
+// admitted are given back, and those that wait leave the queue. It returns the calls that waited.
+func (w *Warehouse) ReleaseArgumentLoads(owner any) []*ArgumentLoadWait {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	var left []*ArgumentLoadWait
+	queue := w.argumentQueue[:0:0]
+	for _, entry := range w.argumentQueue {
+		if entry.Owner == owner {
+			left = append(left, entry)
+		} else {
+			queue = append(queue, entry)
+		}
+	}
+	w.argumentQueue = queue
+	w.argumentLoad = max(0, w.argumentLoad-w.argumentLoadBy[owner])
+	delete(w.argumentLoadBy, owner)
+	w.admitArgumentLoadsLocked()
+	return left
+}
+
+// admitArgumentLoadsLocked admits the calls at the head of the queue while they fit; no call
+// passes the one at the head.
+func (w *Warehouse) admitArgumentLoadsLocked() {
+	for len(w.argumentQueue) > 0 {
+		next := w.argumentQueue[0]
+		if w.maximumArgumentLoad > 0 && w.argumentLoad+next.Bytes > w.maximumArgumentLoad {
+			return
+		}
+		w.argumentQueue = w.argumentQueue[1:]
+		w.argumentLoad += next.Bytes
+		w.argumentLoadBy[next.Owner] += next.Bytes
+		if next.Granted != nil {
+			next.Granted()
+		}
+	}
 }
 
 // IsOpen reports whether Open ran.
