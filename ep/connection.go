@@ -818,7 +818,10 @@ func (c *Connection) RequestWith(ctx context.Context, action uint8, opts Request
 // await waits for the answer to the request id, or forgets it when ctx ends first. A call that
 // is forgotten while it is pending is given up (docs/tensor-arguments.md, "Caller", step 3): its
 // argument leases end and LeaseEnded is sent for them, so a node still loading them stops and
-// never runs the function; a reply that arrives later is one to an unknown id.
+// never runs the function; a reply that arrives later is one to an unknown id. A call whose ctx
+// is cancelled, not at its deadline, is also ended at the node with TerminateExecution
+// (docs/call-deadline.md, "Cancel"), whose answer is not waited for; a call whose ending reply
+// has arrived sends nothing.
 func (c *Connection) await(ctx context.Context, id uint32, p *pending) (any, error) {
 	select {
 	case r := <-p.done:
@@ -835,6 +838,9 @@ func (c *Connection) await(ctx context.Context, id uint32, p *pending) (any, err
 		}
 		if c.forgetPending(id, p) && p.call != nil {
 			c.endCall(p.call, true)
+			if errors.Is(ctx.Err(), context.Canceled) {
+				c.terminateCall(id)
+			}
 		}
 		return nil, ctx.Err()
 	}

@@ -454,9 +454,9 @@ func TestAConnectionThatClosesLeavesItsFunctionsTheirDeadline(t *testing.T) {
 func TestALateTimerLetsNoLateResultThrough(t *testing.T) {
 	var answers atomic.Int32
 	start := func(arrived time.Time) *servedDeadline {
-		d := newServedDeadline(func(milliseconds uint32) {
-			if milliseconds != 30 {
-				t.Errorf("answered for a deadline of %d ms", milliseconds)
+		d := newServedDeadline(func(ending *core.Error) {
+			if ending.Code != core.DeadlineExceeded || ending.Message != data.LeaseErrors.DeadlineExceeded(30) {
+				t.Errorf("answered %v for a deadline of 30 ms", ending)
 			}
 			answers.Add(1)
 		})
@@ -494,7 +494,7 @@ func TestALateTimerLetsNoLateResultThrough(t *testing.T) {
 	// The result and the deadline race: one of them answers, never both.
 	for i := 0; i < 100; i++ {
 		var raced atomic.Int32
-		d := newServedDeadline(func(uint32) { raced.Add(1) })
+		d := newServedDeadline(func(*core.Error) { raced.Add(1) })
 		d.start(1)
 		time.Sleep(time.Millisecond)
 		if d.settle() {

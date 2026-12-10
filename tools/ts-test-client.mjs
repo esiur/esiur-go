@@ -17,7 +17,9 @@
 // uses the ragged tensors of sys/corpus and sys/large-corpus (docs/tensor-ragged.md), prints
 // {"phase":"ragged", ...} and ends after a line on stdin. With {deadlines: true} it only calls the
 // functions of sys/timed with deadlines (docs/call-deadline.md), prints {"phase":"deadlines", ...}
-// and ends after a line on stdin.
+// and ends after a line on stdin. With {cancels: true} it only cancels calls of sys/timed
+// (docs/call-deadline.md, "Cancel"), its own and with TerminateExecution, prints
+// {"phase":"cancels", ...} and ends after a line on stdin.
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -40,6 +42,7 @@ import { QuantizedTensor } from "${root}/src/resource/QuantizedTensor.ts";
 import { TensorLease } from "${root}/src/protocol/EpConnectionLeases.ts";
 import { RaggedTensor } from "${root}/src/data/RaggedTensor.ts";
 import { u16, u32 } from "${root}/src/data/widths.ts";
+import { composeCallRequest } from "${root}/src/data/Leases.ts";
 
 const options = ${JSON.stringify(options)};
 // This client hosts the server account (so it can check the server) and proves its own identity.
@@ -265,6 +268,46 @@ if (options.deadlines) {
     report.leased = await call("sum", [new Tensor(t.f32, [2, 3], new Float32Array([0, 1, 2, 3, 4, 5]))], 5000);
     connection.inlineTensorLimit = 0;
     report.after = await call("quick", []);
+  } catch (e) {
+    report.error = message(e);
+  }
+  print(report);
+  await new Promise((resolve) => {
+    process.stdin.once("data", resolve);
+    process.stdin.once("end", resolve);
+    process.stdin.resume();
+  });
+  connection.close();
+  process.exit(0);
+}
+if (options.cancels) {
+  // Calls of a node hosting a Timed that are cancelled (docs/call-deadline.md, "Cancel"): one
+  // report, {"phase":"cancels", ...}, then the client waits for a line on stdin, connected, and
+  // ends.
+  const report = { phase: "cancels" };
+  const failure = async (reply) => {
+    try { await reply; return "no error"; } catch (e) { return [e.type, e.code, message(e)]; }
+  };
+  const answer = (reply) => reply.then(() => "completed", (e) => [e.type, e.code, message(e)]);
+  try {
+    const timed = await connection.get("sys/timed");
+    const id = timed.ResourceInstanceId;
+    const index = (name) => timed.template.functions.find((f) => f.name === name).index;
+    // This client cancels: the call fails at once, and the node is sent TerminateExecution.
+    const controller = new AbortController();
+    const reply = connection.invokeWith(id, index("wait"), [10000], { signal: controller.signal });
+    await sleep(200);
+    const since = performance.now();
+    controller.abort();
+    report.cancelled = await failure(reply);
+    report.atOnce = performance.now() - since < 100;
+    // A call this client does not cancel itself: the node's own answers to TerminateExecution.
+    const raw = connection.sendComposedRequest(0, composeCallRequest([u32(id), u16(index("wait"))], [10000], { senderParity: 0 }).value);
+    await sleep(200);
+    report.terminated = await answer(connection.sendRequest(0x1d, raw.callbackId));
+    report.raw = await failure(raw.reply);
+    report.again = await answer(connection.sendRequest(0x1d, raw.callbackId));
+    report.after = await connection.invokeWith(id, index("quick"), [], {});
   } catch (e) {
     report.error = message(e);
   }

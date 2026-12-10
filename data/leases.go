@@ -114,6 +114,8 @@ var LeaseErrors = struct {
 	Deadline string
 	// DeadlineExceeded: a call whose deadline passed, by the Deadline its request carried.
 	DeadlineExceeded func(milliseconds uint32) string
+	// Cancelled: a call its caller cancelled (docs/call-deadline.md, "Cancel").
+	Cancelled string
 	// CallItems: a request with fewer items than a call has.
 	CallItems func(items, needed int) string
 	// NotAList: the value of a call request or a Leased reply that is not a list.
@@ -143,6 +145,7 @@ var LeaseErrors = struct {
 	DeadlineExceeded: func(milliseconds uint32) string {
 		return fmt.Sprintf("The deadline of %d ms passed.", milliseconds)
 	},
+	Cancelled: "The call was cancelled.",
 	CallItems: func(items, needed int) string {
 		return fmt.Sprintf("A call request has %d items; this one has %d.", needed, items)
 	},

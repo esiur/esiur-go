@@ -22,7 +22,8 @@ import (
 //
 // Not ported yet, and answered NotImplemented: reattach, TypeDef synchronization, queries,
 // creating, deleting and moving resources, streaming calls and journal queries. KeepAlive is
-// answered by the connection itself.
+// answered by the connection itself. TerminateExecution cancels a call in progress
+// (docs/call-deadline.md, "Cancel").
 type hostedSession struct {
 	conn      *Connection
 	warehouse *resource.Warehouse
@@ -31,10 +32,14 @@ type hostedSession struct {
 	attached  map[uint32]func()
 	events    map[uint32]map[int]bool
 	attaching map[uint32]bool
+	// served are the calls in progress, by callback id: from when the request is read until it is
+	// answered or ended. What a TerminateExecution cancels (docs/call-deadline.md, "Cancel").
+	served map[uint32]*servedDeadline
 }
 
 func newHostedSession(c *Connection, w *resource.Warehouse) *hostedSession {
-	return &hostedSession{conn: c, warehouse: w, attached: map[uint32]func(){}, events: map[uint32]map[int]bool{}, attaching: map[uint32]bool{}}
+	return &hostedSession{conn: c, warehouse: w, attached: map[uint32]func(){}, events: map[uint32]map[int]bool{},
+		attaching: map[uint32]bool{}, served: map[uint32]*servedDeadline{}}
 }
 
 type refusal struct {
@@ -66,6 +71,7 @@ var hostedHandlers = map[uint8]handlerFunc{
 	packet.GetPropertyRegion:   (*hostedSession).getPropertyRegion,
 	packet.Subscribe:           (*hostedSession).subscribe,
 	packet.Unsubscribe:         (*hostedSession).unsubscribe,
+	packet.TerminateExecution:  (*hostedSession).terminateExecution,
 }
 
 func (h *hostedSession) handles(action uint8) bool {
@@ -91,16 +97,27 @@ func (h *hostedSession) run(action uint8, callbackID uint32, tdu *data.ParsedTdu
 
 // serveCall serves a call on a goroutine of its own, under its deadline (docs/call-deadline.md,
 // "Node"), whose clock starts here, as the request is read off the connection. The call is
-// answered once, by its deadline or by this goroutine.
+// answered once, by its deadline, a cancel or this goroutine. It is in progress, and can be
+// cancelled, from here until it is answered or ended.
 func (h *hostedSession) serveCall(action uint8, callbackID uint32, tdu *data.ParsedTdu) {
 	// A call captures the lease session it arrived on, here on the goroutine that reads: its ids
 	// mean nothing in another (docs/tensor-arguments.md, "Failure, timeout and connection loss").
 	session := h.conn.leases.sessionToken()
-	deadline := newServedDeadline(func(milliseconds uint32) {
+	deadline := newServedDeadline(func(ending *core.Error) {
 		if h.conn.leases.isSession(session) {
-			_ = h.conn.SendError(core.Management, callbackID, core.DeadlineExceeded, data.LeaseErrors.DeadlineExceeded(milliseconds))
+			_ = h.conn.SendError(ending.Type, callbackID, ending.Code, ending.Message)
 		}
 	})
+	deadline.done = func() {
+		h.mu.Lock()
+		if h.served[callbackID] == deadline {
+			delete(h.served, callbackID)
+		}
+		h.mu.Unlock()
+	}
+	h.mu.Lock()
+	h.served[callbackID] = deadline
+	h.mu.Unlock()
 	go func() {
 		defer deadline.end()
 		defer func() {
@@ -147,6 +164,9 @@ func (h *hostedSession) close() {
 	stops := h.attached
 	h.attached = map[uint32]func(){}
 	h.events = map[uint32]map[int]bool{}
+	// The calls of the closed session go on as they did (docs/call-deadline.md, "A closed
+	// connection"); nothing cancels them any more.
+	h.served = map[uint32]*servedDeadline{}
 	h.mu.Unlock()
 	for _, stop := range stops {
 		stop()
@@ -537,10 +557,12 @@ func (h *hostedSession) arguments(ctx context.Context, list []any) ([]any, error
 
 // invoke runs a function of a resource for the peer (docs/tensor-arguments.md, "Node"): the target
 // and the managers first, then the arguments are bound (leased ones checked, admitted and loaded),
-// the function runs and its result is answered under the head rule. A call whose deadline passes is
-// answered by that, at each step before the function runs and once it returns. The ctx of a call
-// with a deadline ends at it, with context.DeadlineExceeded, or when the function has returned;
-// that of any other call never does.
+// the function runs and its result is answered under the head rule. A call whose deadline passes, or
+// that is cancelled, is answered by that, at each step before the function runs and once it
+// returns. The ctx of a call with a deadline ends at it, with context.DeadlineExceeded, or when the
+// function has returned; that of any call ends at a cancel, with context.Canceled and the
+// Cancelled error as its cause (context.Cause); that of a call without a deadline ends no other
+// way.
 func (h *hostedSession) invoke(callbackID uint32, tdu *data.ParsedTdu, session *leaseSession, deadline *servedDeadline) error {
 	read, err := h.callValue(packet.InvokeFunction, tdu, deadline)
 	if err != nil {
@@ -672,6 +694,40 @@ func (h *hostedSession) setProperty(callbackID uint32, tdu *data.ParsedTdu) erro
 		}
 	}()
 	return nil
+}
+
+// terminateExecution answers TerminateExecution, which names a call by its callback id
+// (docs/call-deadline.md, "Cancel"). A call in progress is ended as at its deadline: it is answered
+// Cancelled, its argument reads stop and the ctx of its function ends, a call still waiting for
+// admission leaves its queue, and what its function returns later is dropped; then the request is
+// answered Completed. A callback id with no call in progress, or a call answered or ended while the
+// managers judged the request, a deadline due by the clock included, is answered NotAllowed, and
+// so is a request the managers refuse, which leaves the call to go on.
+func (h *hostedSession) terminateExecution(callbackID uint32, tdu *data.ParsedTdu) error {
+	values, err := h.values(tdu, 1)
+	if err != nil {
+		return err
+	}
+	id, err := integer(values[0], "callback id")
+	if err != nil {
+		return err
+	}
+	var served *servedDeadline
+	if id >= 0 && id <= int64(^uint32(0)) {
+		h.mu.Lock()
+		served = h.served[uint32(id)]
+		h.mu.Unlock()
+	}
+	if served == nil {
+		return refuse(core.NotAllowed, "")
+	}
+	if err := h.permit(nil, security.ActionTerminateExecution, nil, core.NotAllowed); err != nil {
+		return err
+	}
+	if !served.cancel() {
+		return refuse(core.NotAllowed, "")
+	}
+	return h.conn.SendReply(packet.ReplyCompleted, callbackID)
 }
 
 // ---- events -------------------------------------------------------------------------------

@@ -856,7 +856,8 @@ func (c *Connection) releaseLeasedReply(tdu *data.ParsedTdu) {
 type servedCall struct {
 	// session is the one the call arrived on: nothing is answered or leased once it has ended.
 	session *leaseSession
-	// deadline answers the call when it passes; nothing else does then.
+	// deadline answers the call when it passes, or when the call is cancelled; nothing else does
+	// then.
 	deadline *servedDeadline
 	args     []any
 	end      func()
@@ -868,7 +869,8 @@ type servedCall struct {
 // before any read; the heads to load are admitted against MaximumArgumentLoad and loaded. A
 // *TensorLease[E] parameter gets the handle, every other one the loaded tensor. A failure is
 // answered here and nil returned, and so is a call whose session ended, which is not answered, and
-// one whose deadline passed, which is answered by that and whose loads stop.
+// one whose deadline passed or that was cancelled, which is answered by that and whose loads stop;
+// one that waits for admission leaves its queue.
 func (h *hostedSession) bindCall(ctx context.Context, callbackID uint32, function *resource.HostedFunction, read *data.CallRequestRead, session *leaseSession, deadline *servedDeadline) *servedCall {
 	c := h.conn
 	t := c.leases
@@ -881,7 +883,7 @@ func (h *hostedSession) bindCall(ctx context.Context, callbackID uint32, functio
 		return nil
 	}
 	// A call whose session ended while its managers ran is dropped, unanswered, and one whose
-	// deadline passed meanwhile is answered by that.
+	// deadline passed, or that was cancelled, meanwhile is answered by that.
 	if !t.isSession(session) || deadline.pass() {
 		return nil
 	}
@@ -960,14 +962,14 @@ func (h *hostedSession) bindCall(ctx context.Context, callbackID uint32, functio
 		bound[ref] = handle
 	}
 
-	// At the deadline the loads fail, and what a running function reads from its handles. The
-	// handles and the admission are the function's until it returns.
-	if len(held) > 0 && deadline.isSet() {
+	// At the deadline or a cancel the loads fail, and what a running function reads from its
+	// handles. The handles and the admission are the function's until it returns.
+	if len(held) > 0 {
 		handles := make([]AnyTensorLease, len(held))
 		for i, a := range held {
 			handles[i] = a.handle
 		}
-		stopReads = deadline.whenPassed(func() { t.stopReads(handles) })
+		stopReads = deadline.whenEnded(func() { t.stopReads(handles) })
 	}
 
 	// Admission and loads; a handle parameter allocates only what it reads.
@@ -1072,7 +1074,8 @@ func (h *hostedSession) checkArgumentHead(function *resource.HostedFunction, ref
 // Leased, the leases registered before it is sent, and Completed otherwise. A result lease past
 // this side's bounds is not created and the answer is Execution ParserLimitExceeded, as for a
 // result too large to send. The call ends after the reply. A call whose session ended is not
-// answered, and nothing of its result is leased; nor is one whose deadline passed, which has been.
+// answered, and nothing of its result is leased; nor is one whose deadline passed or that was
+// cancelled, which has been.
 func (h *hostedSession) sendCallResult(ctx context.Context, callbackID uint32, result any, call *servedCall) {
 	c := h.conn
 	defer call.end()

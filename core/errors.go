@@ -78,6 +78,9 @@ const (
 	// DeadlineExceeded is a call whose deadline passed (docs/call-deadline.md). It does not say
 	// whether the function ran.
 	DeadlineExceeded
+	// Cancelled is a call its caller cancelled with TerminateExecution (docs/call-deadline.md,
+	// "Cancel"). It does not say whether the function ran.
+	Cancelled
 )
 
 var codeNames = [...]string{
@@ -93,6 +96,7 @@ var codeNames = [...]string{
 	"NotImplemented", "NotAllowed", "RateLimitExceeded", "ParserLimitExceeded",
 	"AttachmentLimitExceeded", "AlreadyAttached", "ConnectionLimitExceeded", "CursorExpired",
 	"RevisionConflict", "LeaseNotFound", "TransferFailed", "DeadlineExceeded",
+	"Cancelled",
 }
 
 func (c ExceptionCode) String() string {
