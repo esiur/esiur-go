@@ -223,6 +223,9 @@ func (c *Composer) value(value any, depth int) *ctdu {
 		return c.typedTuple(v, depth)
 	case *TypedTuple:
 		return c.typedTuple(*v, depth)
+	case sentField:
+		// A field of a decoded record that keeps the bytes it arrived in: written as it was.
+		return &ctdu{composed: v.raw, identifier: IDNull}
 	case AnyTensor:
 		if v.isNil() {
 			return fixed(IDNull, nil)

@@ -419,8 +419,10 @@ func (t *leaseTables) isSession(token *leaseSession) (is bool) {
 
 // registerOwnedLeases registers leases this side owns, before the message naming them is queued,
 // since a read can arrive as soon as the head has (docs/tensor-arguments.md, "Sender: head or
-// inline"). A tensor is kept by reference unless LeaseCopies is set. call is what argument
-// leases belong to (compared with ==); nil registers result leases, with an idle deadline.
+// inline"). A lease is a snapshot: a result lease is copied here unless LeaseCopies is
+// LeaseCopiesNone, an argument lease only when it is LeaseCopiesAll, and any other is kept by
+// reference. call is what argument leases belong to (compared with ==); nil registers result
+// leases, with an idle deadline.
 // Either all are registered or none.
 //
 // It returns the ids in the order of sources. A lease past MaximumLeasedBytes, MaximumLeases or
@@ -456,7 +458,7 @@ func (t *leaseTables) registerOwnedLeases(sources []any, call any) ([]uint32, er
 	// made once, when the lease is created, and every copy before any table changes; the bounds
 	// are checked again, and the process bound reserved, once the copies are made.
 	values := append([]any(nil), sources...)
-	if c.LeaseSettings().LeaseCopies {
+	if c.LeaseSettings().LeaseCopies.copies(idle) {
 		c.mu.Lock()
 		err := t.checkLeaseBoundsLocked(bytes, counted)
 		c.mu.Unlock()

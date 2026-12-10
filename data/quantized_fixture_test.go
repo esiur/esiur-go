@@ -27,8 +27,8 @@ type quantizedTensorJSON struct {
 }
 
 type quantizedFieldsJSON struct {
-	Axis      *uint8               `json:"Axis"`
-	BlockSize uint32               `json:"BlockSize"`
+	// Blocks is nil for null and an empty list for [].
+	Blocks    []uint32             `json:"Blocks"`
 	Packing   uint8                `json:"Packing"`
 	Scale     *quantizedTensorJSON `json:"Scale"`
 	Values    *quantizedTensorJSON `json:"Values"`
@@ -394,7 +394,7 @@ func TestWellKnownDefinitionsOfTheFixture(t *testing.T) {
 				// canonical form has neither.
 				answer, ok := mustParse(t, builtIn.Answer).(*TypeDefInfo)
 				if !ok || answer.ID != id || answer.Name != e.TypeName || answer.Kind != KindRecord ||
-					answer.Signature == nil || strconv.FormatUint(*answer.Signature, 10) != e.Signature || len(answer.Properties) != 7 {
+					answer.Signature == nil || strconv.FormatUint(*answer.Signature, 10) != e.Signature || len(answer.Properties) != len(e.Fields) || len(e.Fields) != 6 {
 					t.Fatalf("the answer reads as %#v", answer)
 				}
 				for i, property := range answer.Properties {
@@ -517,42 +517,48 @@ func (e *quantizedTensorJSON) tensor(t *testing.T) AnyTensor {
 	return tensor
 }
 
-// composable is what composes to the record of an entry: the QuantizedTensor its fields hold,
-// or, for a Values that is a ragged value, which no Go field holds, the record of the
-// well-known definition with its fields as they travel.
-func (f quantizedFieldsJSON) composable(t *testing.T) any {
+// value is what a tensor field of an entry holds: nil, a tensor, or a ragged value.
+func (e *quantizedTensorJSON) value(t *testing.T) any {
 	t.Helper()
-	if f.Values == nil || f.Values.Offsets == nil {
-		return f.record(t)
+	if e == nil {
+		return nil
 	}
-	values, err := RaggedFromBytes(elementNamed(t, f.Values.Dtype), f.Values.Shape, f.Values.Offsets, unhex(t, f.Values.Data))
+	if e.Offsets == nil {
+		return e.tensor(t)
+	}
+	ragged, err := RaggedFromBytes(elementNamed(t, e.Dtype), e.Shape, e.Offsets, unhex(t, e.Data))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var axis, scale any
-	if f.Axis != nil {
-		axis = *f.Axis
+	return ragged
+}
+
+// composable is what composes to the record of an entry: the QuantizedTensor its fields hold,
+// or, when a field is a ragged value, which no Go field holds, the record of the well-known
+// definition with its fields as they travel.
+func (f quantizedFieldsJSON) composable(t *testing.T) any {
+	t.Helper()
+	ragged := false
+	for _, field := range []*quantizedTensorJSON{f.Scale, f.Values, f.ZeroPoint} {
+		ragged = ragged || (field != nil && field.Offsets != nil)
 	}
-	if s := f.Scale.tensor(t); s != nil {
-		scale = s
+	if !ragged {
+		return f.record(t)
 	}
-	var zeroPoint any
-	if z := f.ZeroPoint.tensor(t); z != nil {
-		zeroPoint = z
+	var blocks any
+	if f.Blocks != nil {
+		blocks = f.Blocks
 	}
 	def, _ := WellKnownByID(QuantizedTensorTypeDefID)
-	return &LeasedRecord{Definition: def.Definition, Values: []any{axis, f.BlockSize, f.Packing, scale, values, f.Width, zeroPoint}}
+	return &LeasedRecord{Definition: def.Definition,
+		Values: []any{blocks, f.Packing, f.Scale.value(t), f.Values.value(t), f.Width, f.ZeroPoint.value(t)}}
 }
 
 // record is the QuantizedTensor the fields of an entry hold.
 func (f quantizedFieldsJSON) record(t *testing.T) *QuantizedTensor {
 	t.Helper()
-	q := &QuantizedTensor{Axis: f.Axis, BlockSize: f.BlockSize, Packing: f.Packing, Width: f.Width,
-		Values: f.Values.tensor(t), ZeroPoint: f.ZeroPoint.tensor(t)}
-	if scale := f.Scale.tensor(t); scale != nil {
-		q.Scale = scale.(*Tensor[float32])
-	}
-	return q
+	return &QuantizedTensor{Blocks: f.Blocks, Packing: f.Packing, Width: f.Width,
+		Scale: f.Scale.tensor(t), Values: f.Values.tensor(t), ZeroPoint: f.ZeroPoint.tensor(t)}
 }
 
 func describeQuantizedTensor(t AnyTensor) any {
@@ -563,36 +569,29 @@ func describeQuantizedTensor(t AnyTensor) any {
 	return map[string]any{"dtype": fixtureDtypeName(d.Element), "shape": append([]int{}, d.Sizes...), "data": hex.EncodeToString(t.Bytes())}
 }
 
-// describeQuantizedValues is the Values of a record read back: its tensor, or the ragged value
-// the record keeps in the form it was decoded in.
-func describeQuantizedValues(q QuantizedTensor) any {
+// describeQuantizedField is a tensor field of a record read back: its tensor, or the ragged
+// value the record keeps in the form it was decoded in (index is the field's in the definition).
+func describeQuantizedField(q QuantizedTensor, index int, held AnyTensor) any {
 	if wire := q.wireFields(); wire != nil {
-		if r := AsRagged(wire[4]); r != nil {
+		if r := AsRagged(wire[index]); r != nil {
 			d := r.Type()
 			return map[string]any{"dtype": fixtureDtypeName(d.Element), "shape": FixtureShapeJSON(d.Sizes),
 				"offsets": r.OffsetLists(), "data": hex.EncodeToString(r.ValuesTensor().Bytes())}
 		}
 	}
-	return describeQuantizedTensor(q.Values)
+	return describeQuantizedTensor(held)
 }
 
-// describeQuantized is a record read back, in the form of the quantized sections.
+// describeQuantized is a record read back, in the form of the quantized sections: Blocks is null
+// for a nil list and [] for an empty one.
 func describeQuantized(t *testing.T, value any) any {
 	t.Helper()
 	q, ok := value.(QuantizedTensor)
 	if !ok {
 		t.Fatalf("read as %T, not a QuantizedTensor", value)
 	}
-	var axis any
-	if q.Axis != nil {
-		axis = *q.Axis
-	}
-	var scale AnyTensor
-	if q.Scale != nil {
-		scale = q.Scale
-	}
-	return map[string]any{"Axis": axis, "BlockSize": q.BlockSize, "Packing": q.Packing, "Scale": describeQuantizedTensor(scale),
-		"Values": describeQuantizedValues(q), "Width": q.Width, "ZeroPoint": describeQuantizedTensor(q.ZeroPoint)}
+	return map[string]any{"Blocks": q.Blocks, "Packing": q.Packing, "Scale": describeQuantizedField(q, 2, q.Scale),
+		"Values": describeQuantizedField(q, 3, q.Values), "Width": q.Width, "ZeroPoint": describeQuantizedField(q, 5, q.ZeroPoint)}
 }
 
 func sameAsJSON(t *testing.T, got, want any) bool {
@@ -767,10 +766,11 @@ func TestQuantizedRejectsOfTheFixture(t *testing.T) {
 }
 
 // Rule 0: the integer fields sent as other types. The parser decodes the record whatever its
-// fields hold; the rule judges the values that were sent, and a refused record composes back as
-// it was received.
+// fields hold; the rule judges the fields by the type they were sent as and then by value, and a
+// refused record composes back as it was received.
 func TestQuantizedFieldsOfTheFixture(t *testing.T) {
-	entries := loadQuantizedFixture(t).QuantizedFields
+	f := loadQuantizedFixture(t)
+	entries := f.QuantizedFields
 	refused, accepted := 0, 0
 	for _, e := range entries {
 		t.Run(e.Name, func(t *testing.T) {
@@ -795,6 +795,19 @@ func TestQuantizedFieldsOfTheFixture(t *testing.T) {
 				if e.Dequantized == nil || !reflect.DeepEqual(real.Shape, append([]int{}, e.Dequantized.Shape...)) ||
 					hex.EncodeToString(real.Bytes()) != e.Dequantized.Data {
 					t.Fatalf("dequantizes to %v %x", real.Shape, real.Bytes())
+				}
+				// Every field passed, so each is held in its Go field and written again in its
+				// declared type: the record of the quantized section with the same fields.
+				if back.wireFields() != nil {
+					t.Fatal("a record whose fields fit keeps them as they were decoded")
+				}
+				again := hex.EncodeToString(MustCompose(back))
+				declared := false
+				for _, q := range f.Quantized {
+					declared = declared || q.Hex == again
+				}
+				if !declared {
+					t.Fatalf("composes again to %s, which is no record of the quantized section", again)
 				}
 				return
 			}
@@ -834,41 +847,181 @@ func TestQuantizedFieldsOfTheFixture(t *testing.T) {
 			}
 			// A field changed in code makes the record its own fields again.
 			changed := back
-			changed.BlockSize++
+			changed.Width++
 			if changed.wireFields() != nil || back.wireFields() == nil {
 				t.Fatal("a changed record still holds the decoded fields")
 			}
 			if err := changed.Validate(); err != nil && err.Error() == message {
 				t.Fatalf("the changed record is refused by the decoded fields: %v", err)
 			}
+			blocks := back
+			blocks.Blocks = append([]uint32{7}, back.Blocks...)
+			if blocks.wireFields() != nil {
+				t.Fatal("a record with other Blocks still holds the decoded fields")
+			}
 		})
 	}
-	if refused != 7 || accepted != 2 {
+	if refused != 23 || accepted != 6 {
 		t.Fatalf("%d refused and %d accepted entries in quantizedFields", refused, accepted)
 	}
 }
 
-// A record built in code with typed fields always passes rule 0, and a decoded record whose
-// fields fit keeps none as they were sent.
+// A record built in code with typed fields always passes rule 0, and rule 0 goes by the type a
+// field holds before its value.
 func TestQuantizedTypedFieldsPassRuleZero(t *testing.T) {
-	axis := uint8(255)
-	q := &QuantizedTensor{Axis: &axis, BlockSize: math.MaxUint32, Packing: 255, Width: math.MaxUint32}
-	if f, err := q.fields(); err != nil || *f.axis != 255 || f.blockSize != math.MaxUint32 || f.packing != 255 {
+	q := &QuantizedTensor{Blocks: []uint32{math.MaxUint32, 0}, Packing: 255, Width: math.MaxUint32}
+	if f, err := q.fields(); err != nil || !reflect.DeepEqual(f.blocks, q.Blocks) || f.width != math.MaxUint32 || f.packing != 255 {
 		t.Fatalf("%+v %v", f, err)
 	}
+	const width = "QuantizedTensor `Width` must be an integer from 0 to 4294967295"
+	// Not an integer type: the message with no tail, whatever the value.
+	for _, value := range []any{nil, true, 1.5, float32(4), float64(4), "4", math.Inf(1), float32(-2), 1e20,
+		Decimal{Lo: 4}, Float16(0x4400), []uint32{4}} {
+		if _, err := ruleZeroField("Width", value, math.MaxUint32); err == nil || err.Error() != width+"." {
+			t.Fatalf("%T %v: %v", value, value, err)
+		}
+	}
+	// An integer type out of range: named in decimal.
 	for _, c := range []struct {
 		value any
 		text  string
-	}{{true, "true"}, {1.5, "1.5"}, {"4", "4"}, {math.Inf(1), "+Inf"}, {Int128{Hi: 1}, "18446744073709551616"},
-		{float32(-2), "-2"}, {1e20, "100000000000000000000"}} {
-		_, _, err := ruleZeroField("Width", c.value, math.MaxUint32, false)
-		if err == nil || err.Error() != "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not "+c.text+"." {
+	}{{Int128{Hi: 1}, "18446744073709551616"}, {int8(-2), "-2"}, {uint64(1) << 32, "4294967296"}, {int64(-1), "-1"}} {
+		if _, err := ruleZeroField("Width", c.value, math.MaxUint32); err == nil || err.Error() != width+", not "+c.text+"." {
 			t.Fatalf("%T %v: %v", c.value, c.value, err)
 		}
 	}
-	for _, value := range []any{UInt128{Lo: 4}, Int128{Lo: 4}, float32(4), float64(4), int8(4), uint64(4), int(4)} {
-		if n, _, err := ruleZeroField("Width", value, math.MaxUint32, false); err != nil || n != 4 {
+	for _, value := range []any{UInt128{Lo: 4}, Int128{Lo: 4}, int8(4), uint8(4), uint16(4), uint64(4), int(4)} {
+		if n, err := ruleZeroField("Width", value, math.MaxUint32); err != nil || n != 4 {
 			t.Fatalf("%T: %d %v", value, n, err)
 		}
+	}
+
+	// Blocks: Null, or a typed list of an integer type with every item in range.
+	for _, c := range []struct {
+		value any
+		want  []uint32
+	}{{nil, nil}, {[]uint32(nil), nil}, {[]int64(nil), nil}, {[]uint32{}, []uint32{}}, {[]uint32{1, 0}, []uint32{1, 0}},
+		{[]int8{1, 4}, []uint32{1, 4}}, {[]uint16{1, 4}, []uint32{1, 4}}, {[]int32{1, 4}, []uint32{1, 4}},
+		{[]uint64{1, math.MaxUint32}, []uint32{1, math.MaxUint32}}, {[]Int128{{Lo: 3}}, []uint32{3}},
+		{[]UInt128{{Lo: 3}}, []uint32{3}}, {[]int{2, 3}, []uint32{2, 3}}} {
+		got, ok := integerListOf(c.value)
+		if !ok || (got == nil) != (c.want == nil) || !reflect.DeepEqual(append([]uint32{}, got...), append([]uint32{}, c.want...)) {
+			t.Fatalf("%T %v is read as %v (%v)", c.value, c.value, got, ok)
+		}
+	}
+	for _, value := range []any{[]any{uint8(1), uint8(4)}, []float32{1, 4}, []float64{1}, []uint8{1, 4}, uint8(4), "1,4", true,
+		[]int32{-1, 1}, []uint64{1, 1 << 32}, []Int128{{Hi: 1}}, []bool{true}, []string{"1"}, map[string]any{}} {
+		if got, ok := integerListOf(value); ok {
+			t.Fatalf("%T %v is read as the blocks %v", value, value, got)
+		}
+	}
+	// The list a record is given is not the list the rules keep.
+	given := []uint32{1, 4}
+	read, _ := integerListOf(given)
+	given[0] = 9
+	if read[0] != 1 {
+		t.Fatal("the blocks read share the list they were read from")
+	}
+}
+
+// Blocks sent as a TypedList<UInt8> is a list of integers; RawData, which decodes to the same
+// []uint8, is not, and is written again as it arrived.
+func TestQuantizedBlocksTellATypedListOfUInt8FromRawData(t *testing.T) {
+	tail := "0800" + "8807490a000000003e" + "880f4904020200000002000000" + "01020304" + "0800" + "00"
+	record := func(blocks string) []byte {
+		body := "4601ffffffffffffff" + blocks + tail
+		return unhex(t, "88"+hex.EncodeToString([]byte{byte(len(body) / 2)})+body)
+	}
+	typed := mustParse(t, record("88064803"+"08000800")).(QuantizedTensor)
+	if typed.wireFields() != nil || !reflect.DeepEqual(typed.Blocks, []uint32{0, 0}) {
+		t.Fatalf("a TypedList<UInt8> is read as %v", typed.Blocks)
+	}
+	if err := typed.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	raw := record("48020000")
+	bytesOnly := mustParse(t, raw).(QuantizedTensor)
+	err := bytesOnly.Validate()
+	if err == nil || err.Error() != "QuantizedTensor `Blocks` must be null or a list of integers from 0 to 4294967295." {
+		t.Fatalf("RawData in Blocks validates with %v", err)
+	}
+	if got := MustCompose(bytesOnly); !bytes.Equal(got, raw) {
+		t.Fatalf("composes again to %x, want %x", got, raw)
+	}
+}
+
+func TestQuantizedBlocksHelpers(t *testing.T) {
+	if got := QuantizedPerAxis(3, 1); !reflect.DeepEqual(got, []uint32{0, 1, 0}) {
+		t.Fatalf("per axis 1 of rank 3 is %v", got)
+	}
+	if got := QuantizedBlocked(3, 2, 32); !reflect.DeepEqual(got, []uint32{1, 1, 32}) {
+		t.Fatalf("blocked by 32 along axis 2 of rank 3 is %v", got)
+	}
+	if got := QuantizedBlocked(1, 0, math.MaxUint32); !reflect.DeepEqual(got, []uint32{math.MaxUint32}) {
+		t.Fatalf("the largest block is %v", got)
+	}
+	panics := func(want string, f func()) {
+		t.Helper()
+		defer func() {
+			if got := recover(); got != want {
+				t.Fatalf("panicked with %v, want %q", got, want)
+			}
+		}()
+		f()
+	}
+	panics("Axis 3 is outside rank 2.", func() { QuantizedPerAxis(2, 3) })
+	panics("Axis -1 is outside rank 2.", func() { QuantizedBlocked(2, -1, 4) })
+	panics("Axis 0 is outside rank 0.", func() { QuantizedPerAxis(0, 0) })
+	panics("Block size 0 is not from 1 to 4294967295.", func() { QuantizedBlocked(2, 1, 0) })
+
+	// The scale shapes of the table of "The shape of Scale", and the forms beside it.
+	for _, c := range []struct {
+		logical []int
+		blocks  []uint32
+		want    []int
+	}{{[]int{4, 6}, nil, []int{}}, {[]int{4, 6}, QuantizedPerAxis(2, 0), []int{4}}, {[]int{4, 6}, QuantizedBlocked(2, 1, 4), []int{4, 2}},
+		{[]int{4, 6}, []uint32{2, 3}, []int{2, 2}}, {[]int{5, 7}, []uint32{2, 3}, []int{3, 3}}, {[]int{4, 6}, []uint32{0, 0}, []int{}},
+		{[]int{4, 6}, []uint32{1, 8}, []int{4, 1}}, {[]int{2, 0}, []uint32{0, 4}, []int{0}}, {[]int{}, []uint32{}, []int{}},
+		{[]int{3, 5}, []uint32{0, math.MaxUint32}, []int{1}}} {
+		if got := scaleShapeOf(c.logical, c.blocks); !reflect.DeepEqual(got, c.want) {
+			t.Fatalf("blocks %v of %v need %v, want %v", c.blocks, c.logical, got, c.want)
+		}
+	}
+}
+
+// An empty Blocks that is not nil is a list with no item, sent as one: valid only for values of
+// rank 0, where it means what nil means. A list of zeros is sent as it is.
+func TestQuantizedBlocksKeepNilEmptyAndZerosApart(t *testing.T) {
+	scalar := func(blocks []uint32) *QuantizedTensor {
+		return &QuantizedTensor{Blocks: blocks, Scale: MustTensor([]int{}, []float32{0.5}), Values: MustTensor([]int{}, []int8{3})}
+	}
+	null, empty := MustCompose(scalar(nil)), MustCompose(scalar([]uint32{}))
+	if bytes.Equal(null, empty) || null[11] != 0x00 || empty[11] != 0xC1 {
+		t.Fatalf("nil composes to %x and an empty list to %x", null, empty)
+	}
+	for _, wire := range [][]byte{null, empty} {
+		back := mustParse(t, wire).(QuantizedTensor)
+		if (back.Blocks == nil) != bytes.Equal(wire, null) || len(back.Blocks) != 0 {
+			t.Fatalf("%x reads back with Blocks %#v", wire, back.Blocks)
+		}
+		if got := MustCompose(back); !bytes.Equal(got, wire) {
+			t.Fatalf("%x composes again to %x", wire, got)
+		}
+		real, err := back.Dequantize()
+		if err != nil || len(real.Shape) != 0 || real.Data[0] != 1.5 {
+			t.Fatalf("dequantizes to %v (%v)", real, err)
+		}
+	}
+	matrix := &QuantizedTensor{Blocks: []uint32{}, Scale: MustTensor([]int{}, []float32{0.5}), Values: MustTensor([]int{2, 3}, make([]int8, 6))}
+	if err := matrix.Validate(); err == nil || err.Error() != "QuantizedTensor `Blocks` has 0 items and the values have rank 2." {
+		t.Fatalf("an empty list for values of rank 2 validates with %v", err)
+	}
+	matrix.Blocks = []uint32{0, 0}
+	if err := matrix.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	back := mustParse(t, MustCompose(matrix)).(QuantizedTensor)
+	if !reflect.DeepEqual(back.Blocks, []uint32{0, 0}) {
+		t.Fatalf("a list of zeros reads back as %#v", back.Blocks)
 	}
 }

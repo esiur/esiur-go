@@ -43,7 +43,7 @@ func TestTypeDefByIDAnswersTheWellKnownDefinition(t *testing.T) {
 		t.Fatalf("the answer reads as %#v", read)
 	}
 	if info.ID != data.QuantizedTensorTypeDefID || info.Name != data.QuantizedTensorName || info.Signature == nil ||
-		*info.Signature != builtIn.Signature || len(info.Properties) != 7 {
+		*info.Signature != builtIn.Signature || len(info.Properties) != 6 {
 		t.Fatalf("answered %s %d", info.Name, info.ID)
 	}
 

@@ -723,7 +723,7 @@ func TestAGoClientWithoutARegistryExchangesQuantizedTensorsWithAnEsiurDotnetNode
 		t.Fatalf("Wide %#v", probe.Value("Wide"))
 	}
 	// The QuantizedTensor property: the first example under "Bytes".
-	weights := &data.QuantizedTensor{Axis: axis(0), Scale: data.MustTensor([]int{2}, []float32{0.5, 0.25}),
+	weights := &data.QuantizedTensor{Blocks: data.QuantizedPerAxis(2, 0), Scale: data.MustTensor([]int{2}, []float32{0.5, 0.25}),
 		Values: data.MustTensor([]int{2, 3}, []int8{1, -2, 3, -4, 5, -6})}
 	sameRecord(t, "Weights", probe.Value("Weights"), weights)
 	if record, ok := probe.Value("Weights").(*data.QuantizedTensor); ok {
@@ -741,7 +741,7 @@ func TestAGoClientWithoutARegistryExchangesQuantizedTensorsWithAnEsiurDotnetNode
 		must(t, err)
 		sameRecord(t, "NegateAndDouble of "+element.String(), v, negated)
 	}
-	perAxis := &data.QuantizedTensor{Axis: axis(1), Scale: data.MustTensor([]int{5}, []float32{0.5, 3, 0.125, 7, 1.5}),
+	perAxis := &data.QuantizedTensor{Blocks: data.QuantizedPerAxis(2, 1), Scale: data.MustTensor([]int{5}, []float32{0.5, 3, 0.125, 7, 1.5}),
 		Values: data.MustTensor([]int{1, 5}, []data.Float8E5M2{0x3C, 0x7E, 0x80, 0x7B, 0x01})}
 	v, err := probe.Invoke(ctx, "NegateAndDouble", perAxis)
 	must(t, err)
@@ -768,9 +768,9 @@ func TestAGoClientWithoutARegistryExchangesQuantizedTensorsWithAnEsiurDotnetNode
 	if !ok || leased.Definition.ID != data.QuantizedTensorTypeDefID {
 		t.Fatalf("the handle API answered %#v", v)
 	}
-	handle, ok := leased.Values[4].(*TensorLease[int8])
+	handle, ok := leased.Values[3].(*TensorLease[int8])
 	if !ok || handle.Head().String() != "Tensor<Int8>[64,64]" {
-		t.Fatalf("Values is %#v", leased.Values[4])
+		t.Fatalf("Values is %#v", leased.Values[3])
 	}
 	loaded, err := data.QuantizedTensorFromLeased(ctx, leased)
 	must(t, err)
@@ -834,7 +834,7 @@ func TestEsiurDotnetClientExchangesQuantizedTensorsWithAGoNode(t *testing.T) {
 	q.Small.Init(data.MustTensor([]int{6}, []data.Float8E4M3{0x38, 0xC0, 0x7E, 0x7F, 0x01, 0x80}))
 	// 1, -2, 57344, +Infinity, NaN and the smallest subnormal.
 	q.Wide.Init(data.MustTensor([]int{6}, []data.Float8E5M2{0x3C, 0xC0, 0x7B, 0x7C, 0x7E, 0x01}))
-	q.Weights.Init(&data.QuantizedTensor{Axis: axis(0), Scale: data.MustTensor([]int{2}, []float32{0.5, 0.25}),
+	q.Weights.Init(&data.QuantizedTensor{Blocks: data.QuantizedPerAxis(2, 0), Scale: data.MustTensor([]int{2}, []float32{0.5, 0.25}),
 		Values: data.MustTensor([]int{2, 3}, []int8{1, -2, 3, -4, 5, -6})})
 	must(t, node.warehouse.Put(context.Background(), "sys/quantized", q))
 

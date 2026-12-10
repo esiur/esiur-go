@@ -259,7 +259,9 @@ func leaseValue(t *testing.T, registry *data.TypeRegistry, raw json.RawMessage) 
 		Null      *bool    `json:"null"`
 		UInt8     *uint8   `json:"uint8"`
 		UInt32    *uint32  `json:"uint32"`
-		Record    *struct {
+		// UInt32List is the Blocks of a QuantizedTensor: a TypedList<UInt32>.
+		UInt32List *[]uint32 `json:"uint32List"`
+		Record     *struct {
 			TypeDefID uint64            `json:"typeDefId,string"`
 			Fields    []json.RawMessage `json:"fields"`
 		} `json:"record"`
@@ -294,6 +296,8 @@ func leaseValue(t *testing.T, registry *data.TypeRegistry, raw json.RawMessage) 
 		return *v.UInt8
 	case v.UInt32 != nil:
 		return *v.UInt32
+	case v.UInt32List != nil:
+		return append([]uint32{}, *v.UInt32List...)
 	case v.Record != nil:
 		// A well-known record (docs/tensor-quantized.md) is resolved from the built-in table,
 		// which every registry answers first, never from the fixture's records.
@@ -322,14 +326,18 @@ func leaseValue(t *testing.T, registry *data.TypeRegistry, raw json.RawMessage) 
 func dtypeName(element data.TruIdentifier) string { return data.FixtureDtypeName(element) }
 
 // describeRecord is a record a receiver read, its id as a decimal string. A field that is Null
-// is {"null":true}, and a number takes its kind from the field's declared TRU (UInt8 is "uint8",
-// UInt32 is "uint32").
+// is {"null":true}, a number takes its kind from the field's declared TRU (UInt8 is "uint8",
+// UInt32 is "uint32"), and a list of UInt32 is {"uint32List":[...]}.
 func describeRecord(t *testing.T, def *data.TypeDefinition, values []any) any {
 	t.Helper()
 	fields := make([]any, len(values))
 	for i, field := range values {
 		if field == nil {
 			fields[i] = map[string]any{"null": true}
+			continue
+		}
+		if list, ok := field.([]uint32); ok {
+			fields[i] = map[string]any{"uint32List": append([]uint32{}, list...)}
 			continue
 		}
 		if n, ok := data.ToInt64(field); ok && def.Properties[i].ValueType != nil {
@@ -362,14 +370,20 @@ func describeLease(t *testing.T, value any) any {
 		return describeRecord(t, v.Definition, v.Values)
 	case data.QuantizedTensor:
 		def, _ := data.WellKnownByID(data.QuantizedTensorTypeDefID)
-		var axis, scale any
-		if v.Axis != nil {
-			axis = *v.Axis
+		var blocks, scale, values, zeroPoint any
+		if v.Blocks != nil {
+			blocks = v.Blocks
 		}
 		if v.Scale != nil {
 			scale = v.Scale
 		}
-		return describeRecord(t, def.Definition, []any{axis, v.BlockSize, v.Packing, scale, v.Values, v.Width, v.ZeroPoint})
+		if v.Values != nil {
+			values = v.Values
+		}
+		if v.ZeroPoint != nil {
+			zeroPoint = v.ZeroPoint
+		}
+		return describeRecord(t, def.Definition, []any{blocks, v.Packing, scale, values, v.Width, zeroPoint})
 	case leasedLayer:
 		return map[string]any{"record": map[string]any{"typeDefId": "1", "fields": []any{
 			describeLease(t, v.Weights), describeLease(t, v.Moments), describeLease(t, v.Bias), describeLease(t, v.Label)}}}

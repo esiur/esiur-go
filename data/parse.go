@@ -473,6 +473,7 @@ func (p *Parser) recordValues(t *ParsedTdu, def *TypeDefinition, depth int, onHe
 				continue
 			}
 		}
+		short := current.Identifier == IDTypeContinuation || current.Identifier == IDTypeOfTarget
 		if current.Identifier == IDTypeContinuation && previous != nil {
 			inherit(current, previous)
 		} else if current.Identifier == IDTypeOfTarget {
@@ -484,6 +485,16 @@ func (p *Parser) recordValues(t *ParsedTdu, def *TypeDefinition, depth int, onHe
 		v, err := p.decode(current, depth+1)
 		if err != nil {
 			return nil, false, err
+		}
+		if def.GoType == typeQuantizedTensor {
+			// An integer field of the well-known record is noted when it arrives as something
+			// else (docs/tensor-quantized.md, rule 0). The bytes are kept only of a TDU that says
+			// its own type: one that takes it from the declaration is the declared type.
+			var sent []byte
+			if !short {
+				sent = t.Data[offset : offset+current.TotalLength]
+			}
+			v = quantizedDecodedField(i, v, current.Identifier == IDTyped, sent)
 		}
 		values = append(values, v)
 		offset += current.TotalLength

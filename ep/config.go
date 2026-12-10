@@ -117,9 +117,10 @@ type LeaseConfig struct {
 	// MaximumPendingLeaseReads (owner) bounds the lease reads of a connection waiting behind the
 	// sender guard; one more is answered RateLimitExceeded. 64 by default.
 	MaximumPendingLeaseReads int
-	// LeaseCopies (owner) copies a tensor when it is leased. Without it a leased tensor is
-	// served by reference and must not change while it is leased.
-	LeaseCopies bool
+	// LeaseCopies (owner) says which tensors are copied when they are leased, so that every
+	// read of a lease gives the bytes the tensor had when it was leased. The zero value is
+	// LeaseCopiesResults: a result lease is copied, an argument lease is served by reference.
+	LeaseCopies LeaseCopies
 	// LeaseReadWindow (holder) is the number of lease reads outstanding on a connection, shared
 	// by every load and handle read; 4 by default, and at least 1.
 	LeaseReadWindow int
@@ -128,8 +129,53 @@ type LeaseConfig struct {
 	LeaseStallTimeout time.Duration
 }
 
+// LeaseCopies says which tensors an owner copies when it leases them (docs/tensor-arguments.md,
+// "LeaseCopies"). A lease is a snapshot: every read of it, until it ends, gives the bytes the
+// tensor had when the lease was registered. The setting is local and is never sent.
+type LeaseCopies uint8
+
+const (
+	// LeaseCopiesResults, the zero value and the default, copies a result lease when it is
+	// registered and serves an argument lease by reference: the argument is the caller's own
+	// tensor, and its lease ends with the call.
+	LeaseCopiesResults LeaseCopies = iota
+	// LeaseCopiesNone serves every lease by reference. It is a statement by the operator that no
+	// function of this node returns a tensor that anything else can change; a leased tensor
+	// that does change is read torn, and nothing detects it.
+	LeaseCopiesNone
+	// LeaseCopiesAll copies argument leases too.
+	LeaseCopiesAll
+)
+
+// String is the setting as docs/tensor-arguments.md names it: Results, None or All.
+func (l LeaseCopies) String() string {
+	switch l {
+	case LeaseCopiesResults:
+		return "Results"
+	case LeaseCopiesNone:
+		return "None"
+	case LeaseCopiesAll:
+		return "All"
+	}
+	return "LeaseCopies(" + strconv.Itoa(int(l)) + ")"
+}
+
+// copies reports whether a lease is copied when it is registered: a result lease unless the
+// setting is None, an argument lease only when it is All. A value that is none of the three
+// copies as the default does; a connection takes such a value as LeaseCopiesResults.
+func (l LeaseCopies) copies(result bool) bool {
+	switch l {
+	case LeaseCopiesNone:
+		return false
+	case LeaseCopiesAll:
+		return true
+	}
+	return result
+}
+
 // LeaseSettings are the lease settings a connection applies: 0 is no bound, or never for a
-// timeout, and LeaseReadWindow is at least 1.
+// timeout, LeaseReadWindow is at least 1, and LeaseCopies is one of its three values (its zero
+// value is LeaseCopiesResults here too).
 type LeaseSettings struct {
 	MaximumArgumentLoad      int64
 	MaximumResultLoad        int64
@@ -137,7 +183,7 @@ type LeaseSettings struct {
 	MaximumLeases            int
 	LeaseIdleTimeout         time.Duration
 	MaximumPendingLeaseReads int
-	LeaseCopies              bool
+	LeaseCopies              LeaseCopies
 	LeaseReadWindow          int
 	LeaseStallTimeout        time.Duration
 }
@@ -195,10 +241,11 @@ func (l LeaseConfig) settings() LeaseSettings {
 		LeaseCopies:              l.LeaseCopies,
 		LeaseReadWindow:          window,
 		LeaseStallTimeout:        duration(l.LeaseStallTimeout, DefaultLeaseStallTimeout),
-	}
+	}.normalized()
 }
 
-// normalized keeps settings within what they can mean: no negative bound, a window of at least 1.
+// normalized keeps settings within what they can mean: no negative bound, a window of at least 1,
+// and LeaseCopiesResults for a LeaseCopies that is none of the three.
 func (s LeaseSettings) normalized() LeaseSettings {
 	if s.MaximumArgumentLoad < 0 {
 		s.MaximumArgumentLoad = 0
@@ -217,6 +264,9 @@ func (s LeaseSettings) normalized() LeaseSettings {
 	}
 	if s.MaximumPendingLeaseReads < 0 {
 		s.MaximumPendingLeaseReads = 0
+	}
+	if s.LeaseCopies > LeaseCopiesAll {
+		s.LeaseCopies = LeaseCopiesResults
 	}
 	if s.LeaseReadWindow < 1 {
 		s.LeaseReadWindow = 1

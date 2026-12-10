@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -97,17 +98,15 @@ func requantize(x *data.QuantizedTensor) *data.QuantizedTensor {
 		}
 		out.Values = negated
 	}
-	if x.Scale != nil {
-		scale := x.Scale.Copy()
-		for i := range scale.Data {
-			scale.Data[i] *= 2
+	if scale, ok := x.Scale.(*data.Tensor[float32]); ok && scale != nil {
+		doubled := scale.Copy()
+		for i := range doubled.Data {
+			doubled.Data[i] *= 2
 		}
-		out.Scale = scale
+		out.Scale = doubled
 	}
 	return &out
 }
-
-func axis(n uint8) *uint8 { return &n }
 
 // fp8Record is a per-tensor record of FP8 values holding 1, NaN, -0, the largest finite value and
 // the smallest subnormal, and the same record as Requantize returns it.
@@ -133,7 +132,7 @@ func perChannelInt8(rows, columns int) *data.QuantizedTensor {
 	for i := range scale {
 		scale[i] = 1 / float32(i+1)
 	}
-	return &data.QuantizedTensor{Axis: axis(0), Scale: data.MustTensor([]int{rows}, scale),
+	return &data.QuantizedTensor{Blocks: data.QuantizedPerAxis(2, 0), Scale: data.MustTensor([]int{rows}, scale),
 		Values: data.MustTensor([]int{rows, columns}, values)}
 }
 
@@ -155,9 +154,9 @@ func sameRecord(t *testing.T, what string, got any, want *data.QuantizedTensor) 
 		}
 		return
 	}
-	if !reflect.DeepEqual(record.Axis, want.Axis) || record.BlockSize != want.BlockSize || record.Packing != want.Packing ||
+	if (record.Blocks == nil) != (want.Blocks == nil) || !slices.Equal(record.Blocks, want.Blocks) || record.Packing != want.Packing ||
 		record.Width != want.Width {
-		t.Fatalf("%s has Axis %v, BlockSize %d, Packing %d, Width %d", what, record.Axis, record.BlockSize, record.Packing, record.Width)
+		t.Fatalf("%s has Blocks %#v, Packing %d, Width %d", what, record.Blocks, record.Packing, record.Width)
 	}
 	same := func(field string, got, want data.AnyTensor) {
 		t.Helper()
@@ -172,11 +171,7 @@ func sameRecord(t *testing.T, what string, got any, want *data.QuantizedTensor) 
 			t.Fatalf("%s: %s is %s %x, want %s %x", what, field, got, g, want, w)
 		}
 	}
-	var scale data.AnyTensor
-	if record.Scale != nil {
-		scale = record.Scale
-	}
-	same("Scale", scale, want.Scale)
+	same("Scale", record.Scale, want.Scale)
 	same("Values", record.Values, want.Values)
 	same("ZeroPoint", record.ZeroPoint, want.ZeroPoint)
 }
@@ -281,9 +276,9 @@ func TestAQuantizedTensorTravelsBetweenGoPeersWithoutARegistry(t *testing.T) {
 	if !ok || leased.Definition.ID != data.QuantizedTensorTypeDefID {
 		t.Fatalf("the handle API answered %#v", v)
 	}
-	handle, ok := leased.Values[4].(*TensorLease[int8])
+	handle, ok := leased.Values[3].(*TensorLease[int8])
 	if !ok || handle.Head().String() != "Tensor<Int8>[64,64]" {
-		t.Fatalf("Values is %#v", leased.Values[4])
+		t.Fatalf("Values is %#v", leased.Values[3])
 	}
 	loaded, err := data.QuantizedTensorFromLeased(ctx, leased)
 	must(t, err)
@@ -421,7 +416,7 @@ func TestTheQuantizedRejectsOfTheFixtureAtEveryMemberBoundary(t *testing.T) {
 			rejectedAtEveryMemberBoundary(t, &e)
 		})
 	}
-	if records != 22 {
+	if records != 26 {
 		t.Fatalf("%d record entries in quantizedRejects", records)
 	}
 }
@@ -464,7 +459,7 @@ func TestTheQuantizedFieldsOfTheFixtureAtEveryMemberBoundary(t *testing.T) {
 			}
 		})
 	}
-	if refused != 7 || accepted != 2 {
+	if refused != 23 || accepted != 6 {
 		t.Fatalf("%d refused and %d accepted entries in quantizedFields", refused, accepted)
 	}
 }
@@ -700,7 +695,7 @@ func leasedValuesRecord(t *testing.T, leaseID uint32, element data.TruIdentifier
 	must(t, err)
 	builtIn, _ := data.WellKnownByID(data.QuantizedTensorTypeDefID)
 	return &data.LeasedRecord{Definition: builtIn.Definition, Values: []any{
-		nil, uint32(0), uint8(0), data.MustTensor([]int{}, []float32{0.5}), ref, uint32(0), nil}}
+		nil, uint8(0), data.MustTensor([]int{}, []float32{0.5}), ref, uint32(0), nil}}
 }
 
 // peerLeaseID is the first lease id of c's peer.
@@ -770,8 +765,8 @@ func TestAQuantizedTensorWithHeadsIsCheckedFromTheirDescriptors(t *testing.T) {
 		}
 	}
 
-	// A head the declaration refuses is refused before the record's rules: a Scale of Int8, which
-	// both refuse, gets the message of the declaration.
+	// No field of the record declares a tensor: Scale is Dynamic, so a Scale head of Int8 is
+	// refused by rule 3 of the record, from the head's descriptor and before any read.
 	peer, _ := scriptedQuantizer(t, nil)
 	call := async(func() (any, error) {
 		return peer.c.InvokeWith(context.Background(), scriptedID, 0, []any{}, CallOptions{
@@ -779,14 +774,15 @@ func TestAQuantizedTensorWithHeadsIsCheckedFromTheirDescriptors(t *testing.T) {
 	})
 	id, _ := peer.next(packet.InvokeFunction)
 	record := leasedValuesRecord(t, peerLeaseID(peer.c), data.TruInt8, 64, 64)
-	record.Values[3], record.Values[4] = record.Values[4], data.MustTensor([]int{2}, []int8{1, 2})
+	record.Values[2], record.Values[3] = record.Values[3], data.MustTensor([]int{2}, []int8{1, 2})
 	value, _, err := peer.c.Composer().ComposeLeasedReply(record, peer.c.peerLeaseParity())
 	must(t, err)
 	peer.feed(packet.ComposeReply(packet.ReplyLeased, id, value))
 	_, err = call.wait(t)
-	if code, text := messageOf(t, err); code != core.RuntimeException ||
-		!strings.Contains(text, "is declared Tensor<Float32>") || strings.HasPrefix(text, "QuantizedTensor") {
-		t.Fatalf("a head the declaration refuses: %v", err)
+	quantizedRefusalOf(t, "a Scale head of Int8", err,
+		"QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, not Tensor<Int8>[64,64].")
+	if peer.c.leases.heldCount() != 0 {
+		t.Fatal("a handle of the refused record is held")
 	}
 }
 
@@ -861,7 +857,7 @@ func TestTheQuantizedLeaseEntriesOfTheFixtureAgainstALiveConnection(t *testing.T
 	records := map[string]*data.QuantizedTensor{
 		"quantized-values-leased": {Scale: data.MustTensor([]int{}, []float32{0.25}),
 			Values: data.MustTensor([]int{4096, 4096}, values)},
-		"quantized-scale-and-values-leased": {Axis: axis(1), BlockSize: 32,
+		"quantized-scale-and-values-leased": {Blocks: data.QuantizedBlocked(2, 1, 32),
 			Scale: data.MustTensor([]int{4096, 128}, make([]float32, 4096*128)), Values: data.MustTensor([]int{4096, 4096}, values)},
 	}
 	heads := map[string][]string{
@@ -908,7 +904,7 @@ func TestTheQuantizedLeaseEntriesOfTheFixtureAgainstALiveConnection(t *testing.T
 			if !ok || leased.Definition.ID != data.QuantizedTensorTypeDefID || data.ValidateQuantized(leased) != nil {
 				t.Fatalf("the handle API answered %#v", v)
 			}
-			for i, field := range []int{3, 4} {
+			for i, field := range []int{2, 3} {
 				handle, isHandle := leased.Values[field].(AnyTensorLease)
 				if want := heads[name][i]; (want == "") == isHandle || (isHandle && handle.Head().String() != want) {
 					t.Fatalf("field %d is %#v", field, leased.Values[field])
