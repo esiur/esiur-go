@@ -81,6 +81,8 @@ const (
 	// Cancelled is a call its caller cancelled with TerminateExecution (docs/call-deadline.md,
 	// "Cancel"). It does not say whether the function ran.
 	Cancelled
+	// Busy is a call the node is too busy to take: try again, or elsewhere (docs/serving.md).
+	Busy
 )
 
 var codeNames = [...]string{
@@ -96,7 +98,7 @@ var codeNames = [...]string{
 	"NotImplemented", "NotAllowed", "RateLimitExceeded", "ParserLimitExceeded",
 	"AttachmentLimitExceeded", "AlreadyAttached", "ConnectionLimitExceeded", "CursorExpired",
 	"RevisionConflict", "LeaseNotFound", "TransferFailed", "DeadlineExceeded",
-	"Cancelled",
+	"Cancelled", "Busy",
 }
 
 func (c ExceptionCode) String() string {

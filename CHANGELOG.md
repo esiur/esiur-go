@@ -206,6 +206,12 @@
   the request is answered `Completed`. An unknown or already answered callback id, or a call
   whose deadline is due, is answered `NotAllowed`. A `Cancelled` answer from a node is a
   `*core.Error` for which `errors.Is(err, context.Canceled)` holds.
+- **`core.Busy` (52)** (`docs/serving.md` of esiur-dotnet): a node too busy to take a call, a
+  full queue of a served model or one that is stopping, answers an Execution error with this
+  code. Go nodes do not serve models; a Go client tells `Busy` from the model's own failures by
+  `errors.As` to `*core.Error`. Tested against an esiur-dotnet node (`ESIUR_DOTNET_INTEROP`) and
+  an esiur-python node (`ESIUR_PYTHON_SERVING`, the interpreter and `tools/serving_node.py`):
+  batches, `Busy`, priorities (esiur-dotnet), the `ServingStatus` resource, and calls that end while they wait.
 
 ## v0.2.0-rc.1
 
